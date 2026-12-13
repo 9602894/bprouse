@@ -74,13 +74,18 @@ export default function PlayerPage() {
   const resolveGen = useRef(makeStaleGuard());
   /** 已应用过的 init 序号（只接受更新的那次） */
   const initSeqRef = useRef(0);
-
-  // 解析并播放指定集
   /**
-   * ★ 2026-11-10（修复「全屏播完当前集自动连播下一集时退出全屏」）：
-   *   新增 `keepPlayer` 参数。换集/重试时传 true → **不清空 activeUrl**，
-   *   <VideoPlayer> 保持挂载，只靠 url prop 切换视频源，全屏 DOM 不被移除，
-   *   全屏状态自然保持；否则 setActiveUrl('') 会卸载播放器、浏览器强制退出全屏。
+   * ★ 2026-12-13（用户要求「播放出错时自动刷新当前集并更新播放历史」）：
+   *   播放器回调 onError 时的自动重试计数（防止坏源无限循环）；切集/手动重试时归零。
+   */
+  const retryRef = useRef(0);
+
+  /**
+   * 解析并播放指定集。
+   * ★ 2026-11-10：新增 `keepPlayer` —— 换集/重试传 true 时不清空 activeUrl，
+   *   <VideoPlayer> 保持挂载，只靠 url prop 切换视频源，全屏 DOM 不被移除。
+   * ★ 2026-12-13：把「写历史」抽成内部 writeHistory()，**成功 / 解析失败 / 抛异常** 都调用，
+   *   保证历史里的集数始终是「当前正在尝试播放的这一集」，而不是停留在上一次成功的那集。
    */
   const resolve = useCallback(async (d: PlayerInitData, idx: number, preparedUrl = '', keepPlayer = false) => {
     const eps = d.episodes;
@@ -100,6 +105,35 @@ export default function PlayerPage() {
     if (!keepPlayer) setActiveUrl('');
     setParseMsg('');
     setDriveBind(null);
+
+    /**
+     * ★ 2026-12-13 新增：统一写历史。
+     *   原先 recordWatch 只写在 try 末尾 —— 解析失败/抛异常时提前 return，
+     *   历史就停在上一集（用户症状）。现在改成局部函数，成功/失败都走它。
+     *   · 所属档案在初始化时固定，进度回写不能读取后来已切换的当前订阅；
+     *   · 用 d.startTime 而非 uiMem.playTime，避免历史 time 被上一次的错乱值污染。
+     */
+    const writeHistory = () => {
+      if (d.meta?.fromKey || d.meta?.id) {
+        uiMem.playSource = { fromKey: d.meta?.fromKey || '', id: d.meta?.id || '', name: display };
+      }
+      recordWatch({
+        url: target.url,
+        rawUrl: target.url,
+        flag: d.flag,
+        name: display,
+        pic: d.meta?.pic,
+        remarks: label,
+        sourceName: d.meta?.sourceName,
+        sourceKey: d.meta?.fromKey,
+        profileId: d.meta?.profileId,
+        vodId: d.meta?.vodId ?? d.meta?.id,
+        time: d.startTime || 0,
+      });
+      // ★ 立即落盘：历史由本（播放器）窗口写入，主窗口靠读 localStorage 同步
+      saveUiMemory();
+    };
+
     try {
       // 播放器打开后主窗口可能再次切订阅；换集/重试也恢复同一份订阅。
       if (!preparedUrl && d.meta?.profileId) {
@@ -113,42 +147,26 @@ export default function PlayerPage() {
       const playError = playbackResultError(r);
       if (playError) {
         setParseMsg(playError);
+        writeHistory(); // ★ 2026-12-13：解析失败 → 历史照样落到当前集
         return;
       }
       setParseMsg('');
       setActiveUrl(r.url);
+      writeHistory(); // ★ 2026-12-13：解析成功 → 历史落到当前集
     } catch (e) {
       if (!resolveGen.current.isCurrent(gen)) return; // 过期失败：不要用旧集的原始地址顶掉新集
       setParseMsg(e instanceof Error ? e.message : String(e));
+      writeHistory(); // ★ 2026-12-13：异常 → 历史照样落到当前集
       return;
     } finally {
       if (resolveGen.current.isCurrent(gen)) setResolving(false);
     }
-    // 所属档案在初始化时固定，进度回写不能读取后来已切换的当前订阅。
-    if (d.meta?.fromKey || d.meta?.id) {
-      uiMem.playSource = { fromKey: d.meta?.fromKey || '', id: d.meta?.id || '', name: display };
-    }
-    recordWatch({
-      url: target.url,
-      rawUrl: target.url,
-      flag: d.flag,
-      name: display,
-      pic: d.meta?.pic,
-      remarks: label,
-      sourceName: d.meta?.sourceName,
-      sourceKey: d.meta?.fromKey,
-      profileId: d.meta?.profileId,
-      vodId: d.meta?.vodId ?? d.meta?.id,
-      time: d.startTime || 0,
-    });
-    // ★ 立即落盘：历史由本（播放器）窗口写入，主窗口靠读 localStorage 同步；
-    //   若等 schedulePersist 的 2s 防抖，用户快速切回历史页会读到过期/空数据。
-    saveUiMemory();
   }, []);
 
   // 收到初始化数据 → 重置并播放
   const applyInit = useCallback(
     async (d: PlayerInitData) => {
+      retryRef.current = 0; // ★ 2026-12-13：新片/新集 → 重试计数归零
       // 历史记录仅保存当前集；重新取同片详情以恢复上下集，而不是永远只有一集。
       const hydrateGen = resolveGen.current.next();
       setResolving(true);
@@ -192,11 +210,10 @@ export default function PlayerPage() {
   const applySwitch = useCallback(
     (idx: number) => {
       if (init && Number.isInteger(idx) && idx >= 0 && idx < init.episodes.length) {
+        retryRef.current = 0; // ★ 2026-12-13：换集 → 重试计数归零
         const next = { ...init, startTime: 0, lastUrl: '' };
-        // 保持初始化上下文与显示状态一致；后续重试/主窗口复用不能回到旧集。
         next.epIndex = idx;
         setInit(next);
-        // ★ 2026-11-10：keepPlayer=true → 不卸载播放器，全屏保持
         void resolve(next, idx, '', true);
       }
     },
@@ -206,7 +223,6 @@ export default function PlayerPage() {
   useEffect(() => {
     const offInit = client.playerOnInit((d) => {
       const incoming = d as PlayerInitData | undefined;
-      // ★ 2026-09-28：只接受序号更大的 init —— 旧解析晚到的那份不能顶掉正在播放的新内容
       if (!acceptInitSeq(initSeqRef.current, incoming?.initSeq)) return;
       initSeqRef.current = Math.max(initSeqRef.current, Number(incoming?.initSeq) || 0);
       loadingRef.current = false;
@@ -216,11 +232,7 @@ export default function PlayerPage() {
       loadingRef.current = false;
       applySwitch(idx);
     });
-    // 小窗口模式状态同步
     const offMini = client.playerOnMini((m) => setMini(m));
-    // ★ 2026-09-30：订阅就绪 → 通知主进程重发最新的 init。
-    //   新窗口的 `did-finish-load` 可能早于本次订阅（生产产物必现）→ 首推会丢、窗口停在「等待播放…」；
-    //   重发的同一份带相同 initSeq，会被上面的 acceptInitSeq 判重忽略，不会重复应用。
     void client.playerReady().catch(() => undefined);
     return () => {
       offInit();
@@ -239,15 +251,33 @@ export default function PlayerPage() {
   const goEp = useCallback(
     (idx: number) => {
       if (init && Number.isInteger(idx) && idx >= 0 && idx < init.episodes.length) {
+        retryRef.current = 0; // ★ 2026-12-13：换集 → 重试计数归零
         const next = { ...init, startTime: 0, lastUrl: '' };
         next.epIndex = idx;
         setInit(next);
-        // ★ 2026-11-10：keepPlayer=true → 自动连播/手动上一集下一集均不卸载播放器，全屏保持
         void resolve(next, idx, '', true);
       }
     },
     [init, resolve],
   );
+
+  /**
+   * ★ 2026-12-13 新增：播放器内视频出错（加载/解码/源失效）时的自动刷新。
+   *   · 先重置 startTime=0 → resolve 内部 writeHistory 会把历史落到「当前集 · 起点」；
+   *   · 自动重新解析当前集（client.play 拿新直链），最多 3 次，避免坏源无限循环；
+   *   · 超过 3 次就上屏提示，交给用户手动重试/换集。
+   *   keepPlayer=true：不卸载 <VideoPlayer>，全屏状态自然保持。
+   */
+  const handlePlayerError = useCallback(() => {
+    if (!init || !init.episodes[epIndex]) return;
+    if (retryRef.current < 3) {
+      retryRef.current += 1;
+      // resolve 内部会 setResolving(true) → UI 显示「正在解析本集…」作为重试反馈
+      void resolve({ ...init, startTime: 0 }, epIndex, '', true);
+    } else {
+      setParseMsg('当前集多次播放失败，请手动重试或切换集数');
+    }
+  }, [init, epIndex, resolve]);
 
   const eps = init?.episodes || [];
   const canPrev = !!init && epIndex > 0;
@@ -262,8 +292,6 @@ export default function PlayerPage() {
   useEffect(() => {
     const raw = init?.episodes?.[epIndex]?.url || '';
     if (!raw || !activeUrl) return;
-    // ★ 2026-09-29：回写进度也带上来源/资源标识 —— 否则会被写成「按 url 记」的第二条
-    //   （历史按 sourceKey+vodId 分组，同片多集只留一条）
     const hist = {
       flag: init?.flag,
       sourceName: init?.meta?.sourceName,
@@ -283,13 +311,12 @@ export default function PlayerPage() {
           remarks: init?.episodes?.[epIndex]?.name,
           time: sec,
         });
-        // ★ 立即落盘：历史由本（播放器）窗口写入，主窗口历史页靠读 localStorage 同步
         saveUiMemory();
       }
     }, 5000);
     return () => clearInterval(t);
   }, [init, epIndex, activeUrl, curName]);
-  // ★ 卸载兜底：关窗口瞬间把「最新进度」写回历史（5s 定时器已被 clear，不能再丢最后一段进度）
+  // ★ 卸载兜底：关窗口瞬间把「最新进度」写回历史
   useEffect(() => {
     return () => {
       const c = liveRef.current;
@@ -317,13 +344,10 @@ export default function PlayerPage() {
 
   return (
     <>
-      {/* ★ 小窗口模式：不再渲染完整标题栏（那是用户看到的"边框"）——
-          改用一条 18px 细拖拽条：拖窗口、双击还原；按钮悬停才显形，最大限度让画面占满 */}
       {mini ? (
         <div className="mini-strip" onDoubleClick={() => void client.playerSetMini(false)}>
           <span className="mini-strip-title" title={windowTitle}>{windowTitle}</span>
           <div className="mini-strip-btns">
-            {/* ★ 2026-10-08（用户要求）：置顶按钮在 mini 条上（与标题栏同款）；开启态 accent 高亮 */}
             <button
               className="mini-btn"
               style={pinTop ? { color: 'var(--accent)' } : undefined}
@@ -369,9 +393,6 @@ export default function PlayerPage() {
           onPinToggle={togglePinTop}
         />
       )}
-      {/* ★ 2026-09-26：这两层改用 CSS 类（`.pwin-body` / `.pwin-stage`）——内联样式没有
-          `min-height: 0`，flex 的默认 `min-height: auto` 会被视频固有比例撑高，
-          竖屏/超宽视频会把播放器整体顶出视口，底部控制条随之不可见（用户报的「下方 UI 消失」）。 */}
       <div className="pwin-body">
         {driveBind && (
           <DriveBindModal
@@ -380,7 +401,7 @@ export default function PlayerPage() {
             onClose={() => setDriveBind(null)}
             onSaved={() => {
               setDriveBind(null);
-              // ★ 2026-11-10：绑定成功后重解析当前集，keepPlayer=true 保持全屏
+              retryRef.current = 0; // ★ 绑定成功重解析也算一次"重启"，计数归零
               if (init) void resolve(init, epIndex, '', true);
             }}
           />
@@ -398,26 +419,21 @@ export default function PlayerPage() {
               onResolutionChange={setResolution}
               danmakuTitle={((init?.subtitleTitle || init?.title) || '').trim()}
               driveBindProvider={driveBind}
-              // ★ 2026-09-29：在播放器里绑定网盘成功后自动重新解析当前集（不必手动重开播放窗口）
-              // ★ 2026-11-10：keepPlayer=true 保持全屏
               onDriveBound={() => {
                 setDriveBind(null);
+                retryRef.current = 0; // ★ 绑定成功重解析也算一次"重启"，计数归零
                 if (init) void resolve(init, epIndex, '', true);
               }}
-              // ★ 历史续播：进度以历史记录为准（新直链与 playTime 旧键不匹配，须显式传入）
               startTime={init?.startTime || 0}
               canPrev={canPrev}
               canNext={canNext}
               onPrev={() => goEp(epIndex - 1)}
               onNext={() => goEp(epIndex + 1)}
               mini={mini}
-              // ★ 2026-10-08（用户拍板「内置官方构建」）：MPV 高兼容内核 —— 仅本窗口（transparent）可用
               allowMpv
-              // ★ 2026-09-30：图集源（每「集」= 一张图）/ 音乐源 → 图片浏览器 / 音乐播放器显示页码与封面
               epIndex={epIndex}
               epTotal={eps.length}
               cover={init?.meta?.pic}
-              // ★ 2026-10-08（用户要求）：跳过片头片尾 —— 资源键（与历史分组同口径）+ 本集键（原始 episode url）
               skipResourceKey={historyGroupKey({
                 sourceKey: init?.key,
                 vodId: init?.meta?.vodId ?? init?.meta?.id,
@@ -426,13 +442,15 @@ export default function PlayerPage() {
               })}
               skipEpisodeKey={eps[epIndex]?.url || `#${epIndex}`}
               skipEpisodeLabel={eps[epIndex]?.name || curName}
+              // ★ 2026-12-13 新增：视频出错回调 → 自动刷新当前集 + 更新历史
+              onError={handlePlayerError}
             />
           ) : (
              <div className="empty">{resolving ? '正在解析本集…' : parseMsg ? '播放失败，可重试或切换集数' : '等待播放…'}
                {!resolving && init && <div style={{ marginTop: 12, display: 'flex', gap: 12, justifyContent: 'center' }}>
                  <button disabled={!canPrev} onClick={() => goEp(epIndex - 1)}>上一集</button>
-                 {/* ★ 2026-11-10：重试也 keepPlayer=true */}
-                 <button onClick={() => void resolve(init, epIndex, '', true)}>重试</button>
+                 {/* ★ 2026-12-13：手动重试先归零计数 */}
+                 <button onClick={() => { retryRef.current = 0; void resolve(init, epIndex, '', true); }}>重试</button>
                  <button disabled={!canNext} onClick={() => goEp(epIndex + 1)}>下一集</button>
                </div>}
              </div>
