@@ -14,11 +14,11 @@
 //   · 去掉重连次数上限；
 //   · 直播断线静默重连（无提示、无黑屏重建），让用户看不出断线。
 //
-// ★ 2026-12-13（用户要求）：TS 播放源流畅度优化。
-//   · mpegts.js 配置从"极低延迟"改为"适当缓冲 + 延迟追赶 + 自动清理"；
-//   · 开启 stash buffer（1MB 初始），吸收网络抖动；
-//   · liveBufferLatencyChasing 追赶直播源，避免延迟越积越大；
-//   · autoCleanupSourceBuffer 定期清理 MSE 缓冲，防止长时间播放卡顿。
+// ★ 2026-12-13（用户要求）：TS 播放源流畅度优化 + 抖动治理。
+//   · mpegts.js 从"极低延迟"改为"适当缓冲 + 延迟追赶 + 自动清理"；
+//   · 调大追帧阈值（MaxLatency 3.0s / MinRemain 1.0s），减少追帧频繁启停导致的抖动；
+//   · 启用 MSE-in-Worker，把解封装 + MSE 写入移出主线程；
+//   · 新增"卡顿看门狗"：连续 3 秒 currentTime 不推进才静默重建播放器，取代依赖追帧反复抢救。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -132,7 +132,7 @@ async function detectPlaybackSource(
  *   · mpegts 只重建 player，不销毁 <video>；
  *   · 点播错误仍提示，直播错误静默处理（用户看不出断线）。
  *
- * ★ 2026-12-13（用户要求）：TS 播放源流畅度优化（见 playMpegts 配置）。
+ * ★ 2026-12-13（用户要求）：TS 播放源流畅度 + 抖动治理（见 playMpegts / watchdog）。
  */
 function LiveVideoPlayer({
   url,
@@ -160,6 +160,8 @@ function LiveVideoPlayer({
     let destroyed = false;
     let retryTimer: number | null = null;
     let lastRetryAt = 0;
+    // ★ 卡顿看门狗定时器（每次 playMpegts 时重建，在本 effect 作用域内统一管理）
+    let watchdogTimer: number | null = null;
 
     const destroyHls = () => {
       if (hlsRef.current) {
@@ -168,6 +170,10 @@ function LiveVideoPlayer({
       }
     };
     const destroyMpegts = () => {
+      if (watchdogTimer != null) {
+        window.clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
       if (mpegtsRef.current) {
         try { mpegtsRef.current.destroy(); } catch { /* ignore */ }
         mpegtsRef.current = null;
@@ -272,38 +278,45 @@ function LiveVideoPlayer({
           return;
         }
 
-        // ★ 2026-12-13（用户要求）：TS/FLV 流畅度优化。
-        //   原配置 enableStashBuffer:false + stashInitialSize:128（字节）几乎无缓冲，
-        //   网络一抖动就卡。改为"适当缓冲 + 延迟追赶 + 自动清理"：
-        //     · stash buffer 吸收抖动；
-        //     · liveBufferLatencyChasing 在延迟过大时自动追赶直播源；
-        //     · autoCleanupSourceBuffer 定期清理 MSE 缓冲，防长时间播放卡顿。
+        // ★ 2026-12-13（用户要求）：TS/FLV 流畅度 + 抖动治理。
+        //   · 缓冲：给网络波动留容错空间（1MB 初始）；
+        //   · 追帧：阈值调大（MaxLatency 3.0s / MinRemain 1.0s），避免缓冲边缘反复启停；
+        //   · MSE-in-Worker：把解封装 + SourceBuffer 写入移出主线程；
+        //   · liveSync 必须关闭：与 chasing 同时开启会互相震荡，加重抖动。
         const player = mpegts.createPlayer(
-          { type, url: sourceUrl, isLive: mode === 'live' },
+          {
+            type,
+            url: sourceUrl,
+            isLive: mode === 'live',
+            // ★ 显式声明音视频轨，避免编码检测失败关闭 MSE
+            hasAudio: true,
+            hasVideo: true,
+          },
           {
             enableWorker: true,
+            // ★ Chrome 上启用 MSE in Worker，大幅降低主线程压力（mpegts.js v1.8.0+）
+            enableWorkerForMSE: true,
 
-            // 核心改动：开启缓冲，用空间换流畅
+            // 缓冲配置：给网络波动留出足够的容错空间
             enableStashBuffer: true,
-            stashInitialSize: 1024 * 1024,        // 1MB 初始缓冲（原 128 字节过小）
+            stashInitialSize: 1024 * 1024,        // 1MB 初始缓冲
 
-            // 直播必须持续加载
             lazyLoad: false,
 
-            // 延迟追赶：避免缓冲越积越多导致直播"越来越慢"
+            // ★ 追帧：只开 chasing，关闭 liveSync，避免两套机制冲突
+            liveSync: false,
             liveBufferLatencyChasing: true,
             liveBufferLatencyChasingOnPaused: false,
-            liveSync: false,                      // 与 chasing 同时开启会冲突
+            liveBufferLatencyMaxLatency: 3.0,     // 超过 3 秒延迟才触发追赶（默认 1.5s 太敏感）
+            liveBufferLatencyMinRemain: 1.0,      // 追赶后至少保留 1 秒缓冲（默认 0.5s 太激进）
 
-            // 直播禁用精确 seek，避免跳转异常
             accurateSeek: false,
 
-            // 自动清理 MSE 缓冲，防止长时间播放内存膨胀引发卡顿
+            // MSE 缓冲自动清理（防止长时间播放内存膨胀）
             autoCleanupSourceBuffer: true,
-            autoCleanupMaxBackwardDuration: 60,   // 保留最多 60 秒历史
-            autoCleanupMinBackwardDuration: 30,   // 清理到只剩 30 秒
+            autoCleanupMaxBackwardDuration: 60,
+            autoCleanupMinBackwardDuration: 30,
 
-            // 复用 301/302 重定向，对直播流有帮助
             reuseRedirectedURL: true,
           },
         );
@@ -312,6 +325,29 @@ function LiveVideoPlayer({
         player.attachMediaElement(v);
         player.load();
         try { player.play(); } catch { /* ignore */ }
+
+        // ★ 卡顿看门狗：连续 3 秒 currentTime 不推进才判定真卡顿，触发静默重建。
+        //   与追帧逻辑配合：轻微波动交给缓冲和追帧消化，真死锁才重建。
+        let lastTime = v.currentTime;
+        let stuckSeconds = 0;
+        watchdogTimer = window.setInterval(() => {
+          if (destroyed) return;
+          if (modeRef.current !== 'live') return;
+          if (v.paused) { stuckSeconds = 0; lastTime = v.currentTime; return; }
+
+          if (Math.abs(v.currentTime - lastTime) < 0.05) {
+            stuckSeconds += 1;
+            if (stuckSeconds >= 3) {
+              stuckSeconds = 0;
+              console.warn('[TS] 看门狗触发：画面连续 3 秒未推进，静默重建播放器');
+              scheduleRetry();
+            }
+          } else {
+            stuckSeconds = 0;
+            lastTime = v.currentTime;
+          }
+        }, 1000);
+
         player.on(mpegts.Events?.ERROR || 'error', () => {
           if (destroyed) return;
           if (modeRef.current === 'live') scheduleRetry();
@@ -362,6 +398,7 @@ function LiveVideoPlayer({
     return () => {
       destroyed = true;
       if (retryTimer != null) { window.clearTimeout(retryTimer); retryTimer = null; }
+      if (watchdogTimer != null) { window.clearInterval(watchdogTimer); watchdogTimer = null; }
       v.removeEventListener('ended', onEnded);
       v.removeEventListener('error', onErr);
       v.removeEventListener('playing', onPlaying);
