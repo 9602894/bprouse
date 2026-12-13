@@ -1,8 +1,10 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-13（H.264/H.265 针对性优化版）：
-//   · H.264 源：stashInitialSize 提升至 2MB；追帧阈值放宽至 3.0s/1.0s；强制 liveSync: false。
-//   · H.265 源：在 MEDIA_INFO 中检测 hvc1/hev1，若 readyState 长时间为 0 则快速失败，不再无限转圈。
-//   · 重连节流放宽至 3s；看门狗阈值提高至 5s，避免对抖动源过度反应。
+// ★ 2026-12-13（追帧失控修复版）：
+//   · 根因：liveBufferLatencyChasing 在抖动源上反复触发，currentTime 以 3~8 倍速狂奔，
+//     把播放头追到 buffered.end 之外导致死循环 waiting/canplay。
+//   · 修复：彻底关闭追帧（liveBufferLatencyChasing: false），牺牲实时性换流畅。
+//   · 加回看门狗：10 秒阈值，只在真死锁时才重建播放器。
+//   · H.265 fail-fast 极保守化：仅当 readyState 持续 5 秒为 0 才触发，避免误杀能解码的 H.265 源。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -24,7 +26,7 @@ import {
 } from '../live/livePlaybackProbe';
 
 // ============================================================================
-// ===== TS 诊断日志（保留，便于后续继续排查） =====
+// ===== TS 诊断日志 =====
 // ============================================================================
 const TS_DIAG_MAX = 800;
 const tsDiagBuffer: string[] = [];
@@ -181,6 +183,7 @@ function LiveVideoPlayer({
     let retryTimer: number | null = null;
     let lastRetryAt = 0;
     let diagTimer: number | null = null;
+    let watchdogTimer: number | null = null;
     let hevcFailTimer: number | null = null;
 
     const destroyHls = () => {
@@ -191,6 +194,7 @@ function LiveVideoPlayer({
     };
     const destroyMpegts = () => {
       if (diagTimer != null) { window.clearInterval(diagTimer); diagTimer = null; }
+      if (watchdogTimer != null) { window.clearInterval(watchdogTimer); watchdogTimer = null; }
       if (hevcFailTimer != null) { window.clearTimeout(hevcFailTimer); hevcFailTimer = null; }
       if (mpegtsRef.current) {
         try { mpegtsRef.current.destroy(); } catch { /* ignore */ }
@@ -216,7 +220,6 @@ function LiveVideoPlayer({
       if (destroyed || modeRef.current !== 'live') return;
       if (retryTimer != null) return;
       const now = Date.now();
-      // ★ 重连节流从 1.5s 放宽到 3s，给不稳定源更长的恢复窗口
       const wait = Math.max(0, 3000 - (now - lastRetryAt));
       tsDiag('retry.schedule', { waitMs: wait, kind: kindRef.current });
       retryTimer = window.setTimeout(() => {
@@ -300,31 +303,32 @@ function LiveVideoPlayer({
           return;
         }
 
-        // ★ 2026-12-13：针对 H.264 抖动源的优化配置
+        // ★ 2026-12-13 追帧失控修复版配置：
+        //   · liveBufferLatencyChasing: false —— 彻底关闭追帧，这是修复抖动的关键。
+        //     之前日志显示 currentTime 以 3~8 倍速狂奔，把播放头推到 buffered.end 之外，
+        //     造成 waiting↔canplay 高频循环。关闭后自然以 1x 播放，延迟只受网络影响。
+        //   · liveSync: false —— 同样关闭，避免任何形式的播放速率调整。
+        //   · stashInitialSize 2MB —— 初始缓冲用足，让开播前多积累一些数据。
+        //   · autoCleanup 60/30 —— 缩短清理窗口，避免历史缓冲过长影响追帧判定（即使不开追帧也更保守）。
         const playerConfig = {
           enableWorker: true,
           enableWorkerForMSE: false,
 
-          // 核心缓冲：2MB 初始缓冲，吸收不稳定的网络吞吐
           enableStashBuffer: true,
           stashInitialSize: 2 * 1024 * 1024,
 
           lazyLoad: false,
 
-          // ★ 强制 liveSync: false，与 chasing 同时开启会冲突导致冻结[reference:11]
+          // ★ 关闭所有延迟管理：不追帧、不变速，让播放自然进行
           liveSync: false,
-
-          // ★ 追帧阈值放宽：延迟 >3s 才追，追后保留 1s 缓冲，避免缓冲边缘反复启停
-          liveBufferLatencyChasing: true,
+          liveBufferLatencyChasing: false,
           liveBufferLatencyChasingOnPaused: false,
-          liveBufferLatencyMaxLatency: 3.0,
-          liveBufferLatencyMinRemain: 1.0,
 
           accurateSeek: false,
 
           autoCleanupSourceBuffer: true,
-          autoCleanupMaxBackwardDuration: 120,
-          autoCleanupMinBackwardDuration: 60,
+          autoCleanupMaxBackwardDuration: 60,
+          autoCleanupMinBackwardDuration: 30,
 
           deferLoadAfterSourceOpen: true,
           fixAudioTimestampGap: true,
@@ -343,7 +347,8 @@ function LiveVideoPlayer({
         player.load();
         try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
 
-        // ★ H.265 快速失败检测：一旦 MEDIA_INFO 报告 hvc1/hev1 且 readyState 持续为 0，则停止重试
+        // ★ H.265 极保守 fail-fast：仅在 readyState 持续 5 秒为 0 才中断。
+        //   从日志看 H.265 在大多数环境能正常解码，此检测只作为最后兜底。
         let detectedHevc = false;
         player.on((mpegts.Events as any)?.MEDIA_INFO, (info: any) => {
           tsDiag('mpegts.MEDIA_INFO', info);
@@ -351,21 +356,17 @@ function LiveVideoPlayer({
           if (codec.startsWith('hvc1') || codec.startsWith('hev1')) {
             detectedHevc = true;
             tsDiag('h265.detected', { codec });
-            // 给 3 秒窗口观察 readyState 是否推进
             hevcFailTimer = window.setTimeout(() => {
               if (destroyed) return;
               if (v.readyState === 0) {
                 tsDiag('h265.unsupported.failfast', { readyState: v.readyState, codec });
-                // 停止该 URL 的无限重试，标记为不可播放
-                // 这里选择：销毁 player，不再 scheduleRetry，让上层显示不可用
                 destroyMpegts();
-                cbRef.current.onVideoError('该 H.265 流当前环境不支持解码，请切换其他线路');
+                cbRef.current.onVideoError('该 H.265 流当前环境无法解码，请切换其他线路');
               }
-            }, 3000);
+            }, 5000);
           }
         });
 
-        // 挂载其余诊断事件
         const diagEvents = ['ERROR', 'LOADING_COMPLETE', 'RECOVERED_EARLY_EOF', 'STATISTICS_INFO', 'LOG'];
         for (const name of diagEvents) {
           const ev = (mpegts.Events as any)?.[name];
@@ -384,7 +385,7 @@ function LiveVideoPlayer({
           });
         }
 
-        // video 状态采样：前 30 秒每秒一次，之后每 2 秒一次
+        // video 状态采样
         let diagTick = 0;
         diagTimer = window.setInterval(() => {
           if (destroyed) return;
@@ -404,6 +405,26 @@ function LiveVideoPlayer({
             buffered: buf,
             error: v.error ? { code: v.error.code, message: v.error.message } : null,
           });
+        }, 1000);
+
+        // ★ 卡顿看门狗：10 秒阈值，仅在真死锁时重建（避免误杀追帧关闭后的正常缓冲等待）。
+        let lastWatchdogTime = 0;
+        let stuckSeconds = 0;
+        watchdogTimer = window.setInterval(() => {
+          if (destroyed) return;
+          if (modeRef.current !== 'live') return;
+          if (v.paused) { stuckSeconds = 0; lastWatchdogTime = v.currentTime; return; }
+          if (Math.abs(v.currentTime - lastWatchdogTime) < 0.1) {
+            stuckSeconds += 1;
+            if (stuckSeconds >= 10) {
+              tsDiag('watchdog.stuck10s', { currentTime: +v.currentTime.toFixed(2), readyState: v.readyState });
+              stuckSeconds = 0;
+              scheduleRetry();
+            }
+          } else {
+            stuckSeconds = 0;
+            lastWatchdogTime = v.currentTime;
+          }
         }, 1000);
       } catch (e) {
         tsDiag('mpegts.playMpegts.throw', e);
@@ -466,6 +487,7 @@ function LiveVideoPlayer({
       destroyed = true;
       if (retryTimer != null) { window.clearTimeout(retryTimer); retryTimer = null; }
       if (diagTimer != null) { window.clearInterval(diagTimer); diagTimer = null; }
+      if (watchdogTimer != null) { window.clearInterval(watchdogTimer); watchdogTimer = null; }
       if (hevcFailTimer != null) { window.clearTimeout(hevcFailTimer); hevcFailTimer = null; }
       v.removeEventListener('ended', onEnded);
       v.removeEventListener('error', onErr);
