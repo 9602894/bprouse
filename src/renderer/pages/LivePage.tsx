@@ -1,13 +1,12 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-13（分片连续播放版）：
-//   · 根因：同一路直播的 .ts 分片 URL 变化（85.ts → 86.ts → 88.ts）时，
-//     原实现 useEffect([url]) 会 destroy + 重建 mpegts Player，
-//     导致每次分片切换都重新探测、重新等关键帧、waiting/canplay 循环、缓冲膨胀。
-//   · 修复：引入 LiveEngine，播放器实例与 URL 解耦。
-//     同族分片只入队，连续喂给同一个 mpegts 实例；换频道/换线路/换编码才重建。
-//   · 保留 2026-12-13 追帧失控修复：liveBufferLatencyChasing / liveSync 继续关闭。
-//   · 新增：分片去重排序、缺号等待、预取、缓冲上限暂停拉流、URL 日志脱敏。
-//   · 保留：10 秒卡顿看门狗、H.265 极保守 fail-fast、TS 诊断日志复制。
+// ★ 2026-12-14（回退到可播放版 + LiveEngine 稳定 video）
+//   · 上一版 customLoader 方案在你的 mpegts.js 版本下不能播放：
+//     customLoader 被放进 mediaDataSource（应在 playerConfig），或 mpegts.js 不支持。
+//     表现：mpegts.create 后 3~30ms 立即 NetworkError，3 秒重试循环，永远黑屏。
+//   · 本版回退到 2026-12-13 追帧失控修复版的播放逻辑，保证能播放。
+//   · 引入 LiveEngine 稳定 video 元素，URL 变化不再让 React 重建播放器链路。
+//   · 保留：追帧关闭、看门狗 10s、H.265 极保守 fail-fast、URL 脱敏、TS 诊断。
+//   · 移除：customLoader、SegmentProvider、SegmentLoader、blob URL、预加载。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -69,7 +68,7 @@ function tsDiagCopyAll(): string {
   return text;
 }
 
-/** 日志脱敏：把 /live/<user>/<pass>/ 中间段替换成 ***，保留文件名便于定位 */
+/** 日志脱敏：把 /live/<user>/<pass>/ 中间段替换成 *** */
 function redactUrl(url: string): string {
   try {
     const u = new URL(url);
@@ -176,232 +175,7 @@ async function detectPlaybackSource(
 }
 
 // ============================================================================
-// ===== 分片连续播放：SegmentProvider + SegmentLoader =====
-// ============================================================================
-
-/** 从 .../85.ts 中提取序号 85；非数字分片返回 null */
-function extractTsSeq(url: string): number | null {
-  try {
-    const u = new URL(url);
-    const m = u.pathname.match(/\/(\d+)\.ts$/i);
-    if (m) return Number(m[1]);
-  } catch { /* ignore */ }
-  const m = String(url).match(/\/(\d+)\.ts(?:\?|#|$)/i);
-  return m ? Number(m[1]) : null;
-}
-
-/** 同一路直播分片的族 key：origin + path 前缀 + '#.ts'；非数字分片返回 null */
-function tsFamilyKey(url: string): string | null {
-  try {
-    const u = new URL(url);
-    const m = u.pathname.match(/^(.*\/)\d+\.ts$/i);
-    if (!m) return null;
-    return `${u.origin}${m[1]}#.ts`;
-  } catch {
-    const m = String(url).match(/^(.*\/)\d+\.ts(?:\?|#|$)/i);
-    return m ? `${m[1]}#.ts` : null;
-  }
-}
-
-/** 播放器复用判定的流族 key：分片 .ts 用前缀，其它用完整 URL */
-function streamFamilyKey(url: string): string {
-  return tsFamilyKey(url) ?? url;
-}
-
-interface LiveSegment { url: string; seq: number }
-
-/**
- * 分片提供器：
- * - 去重、排序、防回退
- * - 缺号时短暂等待，避免 87 直接跳到 89
- * - 支持 pause/resume，用于缓冲上限控制
- */
-class SegmentProvider {
-  private queue: LiveSegment[] = [];
-  private seen = new Set<number>();
-  private lastSeq = -1;
-  private waiters: Array<() => void> = [];
-  private resumeWaiters: Array<() => void> = [];
-  private paused = false;
-  private destroyed = false;
-  private gapSeq = -1;
-  private gapDeadline = 0;
-
-  push(list: LiveSegment[]): void {
-    if (this.destroyed || !Array.isArray(list) || !list.length) return;
-
-    const normalized = list
-      .map((s) => ({
-        url: s.url,
-        seq: Number.isFinite(Number(s.seq)) ? Number(s.seq) : (extractTsSeq(s.url) ?? -1),
-      }))
-      .filter((s) => !!s.url && s.seq >= 0)
-      .sort((a, b) => a.seq - b.seq);
-
-    let changed = false;
-    for (const s of normalized) {
-      if (this.seen.has(s.seq)) continue;
-      if (s.seq <= this.lastSeq) continue; // 回退分片直接丢掉
-      this.seen.add(s.seq);
-      this.queue.push(s);
-      changed = true;
-    }
-
-    if (changed) {
-      this.queue.sort((a, b) => a.seq - b.seq);
-      this.notify();
-    }
-  }
-
-  private notify() {
-    const ws = this.waiters;
-    this.waiters = [];
-    ws.forEach((w) => w());
-  }
-
-  async next(): Promise<LiveSegment | null> {
-    while (!this.destroyed) {
-      if (this.paused) {
-        await new Promise<void>((resolve) => this.resumeWaiters.push(resolve));
-        continue;
-      }
-
-      if (this.queue.length) {
-        const first = this.queue[0];
-
-        // 缺号等待：最多 1.5 秒，避免无限等
-        if (this.lastSeq >= 0 && first.seq > this.lastSeq + 1) {
-          const now = Date.now();
-          if (this.gapSeq !== first.seq) {
-            this.gapSeq = first.seq;
-            this.gapDeadline = now + 1500;
-          }
-          if (now < this.gapDeadline) {
-            await new Promise<void>((r) => setTimeout(r, 100));
-            continue;
-          }
-        }
-
-        const s = this.queue.shift()!;
-        this.lastSeq = Math.max(this.lastSeq, s.seq);
-        return s;
-      }
-
-      await new Promise<void>((resolve) => this.waiters.push(resolve));
-    }
-    return null;
-  }
-
-  pause(): void { this.paused = true; }
-
-  resume(): void {
-    if (!this.paused) return;
-    this.paused = false;
-    const rs = this.resumeWaiters;
-    this.resumeWaiters = [];
-    rs.forEach((r) => r());
-    this.notify();
-  }
-
-  destroy(): void {
-    this.destroyed = true;
-    this.notify();
-    const rs = this.resumeWaiters;
-    this.resumeWaiters = [];
-    rs.forEach((r) => r());
-  }
-}
-
-/**
- * mpegts.js 自定义 Loader：
- * 按序拉取多个 .ts 分片，连续 onDataArrival 给同一个解析器。
- * 注意：mpegts.js 通过 playerConfig 传入，拿不到就回退到 static fallback。
- *       当前页面只有单个播放器实例，fallback 足够；多实例场景需改成实例 map。
- */
-class SegmentLoader {
-  public onDataArrival!: (ab: ArrayBuffer, byteStart: number, receivedLength: number) => void;
-  public onError!: (type: string, info: any) => void;
-  public onContentLengthKnown?: (len: number) => void;
-  public onURLRedirect?: (url: string) => void;
-  public onComplete?: () => void;
-
-  private provider: SegmentProvider;
-  private destroyed = false;
-  private working = true;
-  private byteStart = 0;
-  private controller: AbortController | null = null;
-  private failCount = 0;
-
-  private static fallbackProvider: SegmentProvider | null = null;
-  static setFallbackProvider(p: SegmentProvider) { SegmentLoader.fallbackProvider = p; }
-
-  constructor(_seekHandler: any, config: any) {
-    const provider = config?.segmentProvider || SegmentLoader.fallbackProvider;
-    if (!provider) throw new Error('SegmentLoader: missing SegmentProvider');
-    this.provider = provider;
-    void this.start();
-  }
-
-  private async start() {
-    while (!this.destroyed) {
-      const seg = await this.provider.next();
-      if (!seg || this.destroyed) break;
-
-      try {
-        await this.fetchSegment(seg);
-        this.failCount = 0;
-      } catch (err: any) {
-        if (this.destroyed) break;
-        this.failCount += 1;
-        tsDiag('segment.fetch.fail', { seq: seg.seq, url: redactUrl(seg.url), err: String(err?.message || err) });
-
-        if (this.failCount >= 3) {
-          this.working = false;
-          this.onError?.('NetworkError', { code: -1, msg: `segment failed: ${seg.seq}` });
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 500));
-      }
-    }
-  }
-
-  private async fetchSegment(seg: LiveSegment) {
-    this.controller = new AbortController();
-    const resp = await fetch(seg.url, {
-      cache: 'no-store',
-      signal: this.controller.signal,
-      headers: { Accept: 'video/mp2t,*/*' },
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-
-    const reader = resp.body?.getReader();
-    if (!reader) throw new Error('response body is empty');
-
-    while (!this.destroyed) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      const ab = value.buffer.slice(
-        value.byteOffset,
-        value.byteOffset + value.byteLength,
-      ) as ArrayBuffer;
-      const start = this.byteStart;
-      this.byteStart += ab.byteLength;
-      this.onDataArrival?.(ab, start, this.byteStart);
-    }
-  }
-
-  destroy() {
-    this.destroyed = true;
-    this.working = false;
-    this.controller?.abort();
-  }
-
-  isWorking() { return this.working && !this.destroyed; }
-}
-
-// ============================================================================
-// ===== LiveEngine：播放器实例与 URL 解耦 =====
+// ===== LiveEngine：稳定 video 元素，每次 URL 变化只重建播放器 =====
 // ============================================================================
 
 interface EngineCallbacks {
@@ -413,11 +187,9 @@ class LiveEngine {
   private video: HTMLVideoElement;
   private cb: EngineCallbacks;
   private destroyed = false;
-  private token = 0;
 
   private hls: any = null;
   private mpegtsPlayer: any = null;
-  private segmentProvider: SegmentProvider | null = null;
 
   private retryTimer: number | null = null;
   private lastRetryAt = 0;
@@ -426,12 +198,10 @@ class LiveEngine {
   private hevcFailTimer: number | null = null;
 
   private currentUrl = '';
-  private currentFamily = '';
   private currentKind: MediaKind = 'unknown';
   private currentMode: PlaybackMode = 'live';
   private detectedHevc = false;
 
-  private pendingSegments: LiveSegment[] = [];
   private lastWatchdogTime = 0;
   private stuckSeconds = 0;
   private diagTick = 0;
@@ -444,61 +214,33 @@ class LiveEngine {
     this.bindVideoEvents();
   }
 
-  // ---------- 对外：切换 URL ----------
+  // ---------- 对外：切到新 URL ----------
   async switchTo(url: string): Promise<void> {
     if (this.destroyed || !url) return;
-
-    const family = streamFamilyKey(url);
-    const seg: LiveSegment = { url, seq: extractTsSeq(url) ?? 0 };
-    const isSegmentedTs = tsFamilyKey(url) != null;
-
-    // 同族分片：只入队，不重建
-    if (isSegmentedTs && family === this.currentFamily) {
-      this.currentUrl = url;
-      if (this.segmentProvider) {
-        this.segmentProvider.push([seg]);
-        tsDiag('player.pushSegment', { url: redactUrl(url) });
-      } else {
-        // 初始化尚未完成，先挂起，rebuild 后 flush
-        this.pendingSegments.push(seg);
-        tsDiag('player.pendingSegment', { url: redactUrl(url) });
-      }
-      return;
-    }
-
-    // 换台/换线路/换编码：重建
     this.currentUrl = url;
-    this.currentFamily = family;
-    this.pendingSegments = [];
-    await this.rebuild(url);
-  }
-
-  // ---------- 重建 ----------
-  private async rebuild(url: string): Promise<void> {
-    const token = ++this.token;
-    this.teardownPlayback();
+    this.teardown();
     tsDiag('player.mount', { url: redactUrl(url) });
 
     const { kind, mode, reason } = await detectPlaybackSource(url);
-    if (this.destroyed || token !== this.token) return;
+    if (this.destroyed) return;
 
     this.currentKind = kind;
     this.currentMode = mode;
     this.cb.onModeDetected?.(mode, reason);
 
     if (kind === 'hls') this.playHls(url);
-    else if (kind === 'flv') void this.playMpegts('flv', url, mode, false);
-    else if (kind === 'ts') this.playTs(url);
+    else if (kind === 'flv') void this.playMpegts('flv', url, mode);
+    else if (kind === 'ts') void this.playMpegts('mpegts', url, mode);
     else if (kind === 'native') this.playNative(url);
     else this.playHls(url);
   }
 
-  private playTs(url: string) {
-    if (tsFamilyKey(url)) void this.playMpegtsSegmented(url);
-    else void this.playMpegts('mpegts', url, 'live', false);
+  // ---------- 播放器实现 ----------
+  private safePlay() {
+    const p = this.video.play();
+    if (p && typeof p.catch === 'function') p.catch((e: unknown) => tsDiag('video.play.reject', e));
   }
 
-  // ---------- 播放器实现 ----------
   private playNative(url: string) {
     tsDiag('native.play', { url: redactUrl(url) });
     if (this.video.src !== url) {
@@ -552,181 +294,117 @@ class LiveEngine {
     });
   }
 
-  /** 分段 .ts：SegmentProvider + customLoader，连续喂给同一个 mpegts 实例 */
-  private async playMpegtsSegmented(firstUrl: string) {
+  private async playMpegts(type: 'flv' | 'mpegts', sourceUrl: string, mode: PlaybackMode) {
     this.destroyMpegts();
-    const provider = new SegmentProvider();
-    this.segmentProvider = provider;
-    const firstSeg: LiveSegment = { url: firstUrl, seq: extractTsSeq(firstUrl) ?? 0 };
-    provider.push([firstSeg]);
-    if (this.pendingSegments.length) {
-      provider.push(this.pendingSegments);
-      this.pendingSegments = [];
-    }
-
-    const mpegts = await this.loadMpegtsModule();
-    if (this.destroyed) return;
-    if (!mpegts || typeof mpegts.isSupported !== 'function' || !mpegts.isSupported()) {
-      tsDiag('mpegts.unsupported', { hasModule: !!mpegts });
-      this.playNative(this.currentUrl);
-      return;
-    }
-
-    SegmentLoader.setFallbackProvider(provider);
-    const config = this.mpegtsConfig();
-    config.segmentProvider = provider;
-
-    const mediaDataSource: any = {
-      type: 'mpegts',
-      url: 'segment-provider://live',
-      isLive: true,
-      hasAudio: true,
-      hasVideo: true,
-      customLoader: SegmentLoader,
-    };
-    tsDiag('mpegts.create', {
-      mediaDataSource: { ...mediaDataSource, url: redactUrl(firstUrl) },
-      playerConfig: this.sanitizeConfig(config),
-    });
-
-    const player = mpegts.createPlayer(mediaDataSource, config);
-    this.mpegtsPlayer = player;
-    this.bindMpegtsEvents(mpegts, player);
-    player.attachMediaElement(this.video);
-    player.load();
-    try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
-    this.startDiagnostics();
-    this.startWatchdog();
-  }
-
-  /** 非分段 .ts / flv：沿用原生 URL */
-  private async playMpegts(type: 'flv' | 'mpegts', sourceUrl: string, mode: PlaybackMode, _segmented: boolean) {
-    this.destroyMpegts();
-    const mpegts = await this.loadMpegtsModule();
-    if (this.destroyed) return;
-    if (!mpegts || typeof mpegts.isSupported !== 'function' || !mpegts.isSupported()) {
-      tsDiag('mpegts.unsupported', { hasModule: !!mpegts });
-      this.playNative(sourceUrl);
-      return;
-    }
-
-    const config = this.mpegtsConfig();
-    const mediaDataSource = {
-      type, url: sourceUrl, isLive: mode === 'live',
-      hasAudio: true, hasVideo: true,
-    };
-    tsDiag('mpegts.create', {
-      mediaDataSource: { ...mediaDataSource, url: redactUrl(sourceUrl) },
-      playerConfig: this.sanitizeConfig(config),
-    });
-
-    const player = mpegts.createPlayer(mediaDataSource, config);
-    this.mpegtsPlayer = player;
-    this.bindMpegtsEvents(mpegts, player);
-    player.attachMediaElement(this.video);
-    player.load();
-    try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
-    this.startDiagnostics();
-    this.startWatchdog();
-  }
-
-  private async loadMpegtsModule(): Promise<any> {
     try {
-      const mod = await import(/* @vite-ignore */ 'mpegts.js');
-      return (mod as any)?.default || (mod as any);
-    } catch (e) {
-      tsDiag('mpegts.import.fail', e);
-      return null;
-    }
-  }
-
-  /**
-   * ★ 保留 2026-12-13 追帧失控修复配置：
-   *   关闭 liveSync / liveBufferLatencyChasing，避免 currentTime 以 3~8 倍速狂奔。
-   *   stashInitialSize 2MB、autoCleanup 60/30 保留，保证直播有足够初始缓冲。
-   */
-  private mpegtsConfig(): any {
-    return {
-      enableWorker: true,
-      enableWorkerForMSE: false,
-
-      enableStashBuffer: true,
-      stashInitialSize: 2 * 1024 * 1024,
-
-      lazyLoad: false,
-
-      liveSync: false,
-      liveBufferLatencyChasing: false,
-      liveBufferLatencyChasingOnPaused: false,
-
-      accurateSeek: false,
-
-      autoCleanupSourceBuffer: true,
-      autoCleanupMaxBackwardDuration: 60,
-      autoCleanupMinBackwardDuration: 30,
-
-      deferLoadAfterSourceOpen: true,
-      fixAudioTimestampGap: true,
-      reuseRedirectedURL: true,
-    };
-  }
-
-  private sanitizeConfig(config: any): any {
-    const c: any = { ...config };
-    delete c.segmentProvider;
-    return c;
-  }
-
-  private bindMpegtsEvents(mpegts: any, player: any) {
-    this.detectedHevc = false;
-
-    player.on((mpegts.Events as any)?.MEDIA_INFO, (info: any) => {
-      tsDiag('mpegts.MEDIA_INFO', info);
-      const codec = String(info?.videoCodec || '');
-      if (codec.startsWith('hvc1') || codec.startsWith('hev1')) {
-        this.detectedHevc = true;
-        tsDiag('h265.detected', { codec });
-        if (this.hevcFailTimer != null) window.clearTimeout(this.hevcFailTimer);
-        this.hevcFailTimer = window.setTimeout(() => {
-          if (this.destroyed) return;
-          if (this.video.readyState === 0) {
-            tsDiag('h265.unsupported.failfast', { readyState: this.video.readyState, codec });
-            this.destroyMpegts();
-            this.cb.onVideoError('该 H.265 流当前环境无法解码，请切换其他线路');
-          }
-        }, 5000);
+      const mod = await import(/* @vite-ignore */ 'mpegts.js').catch((e: unknown) => {
+        tsDiag('mpegts.import.fail', e);
+        return null;
+      });
+      if (this.destroyed) return;
+      const mpegts: any = (mod as any)?.default || (mod as any);
+      if (!mpegts || typeof mpegts.isSupported !== 'function' || !mpegts.isSupported()) {
+        tsDiag('mpegts.unsupported', { hasModule: !!mpegts });
+        this.playNative(sourceUrl);
+        return;
       }
-    });
 
-    const diagEvents = ['ERROR', 'LOADING_COMPLETE', 'RECOVERED_EARLY_EOF', 'STATISTICS_INFO', 'LOG'];
-    for (const name of diagEvents) {
-      const ev = (mpegts.Events as any)?.[name];
-      if (!ev) continue;
-      player.on(ev, (info: unknown) => {
-        // STATISTICS_INFO / LOG 频率高，用脱敏但保留结构
-        if (name === 'STATISTICS_INFO') {
-          const s: any = info;
-          tsDiag(`mpegts.${name}`, {
-            speed: s?.speed,
-            loaderType: s?.loaderType,
-            currentSegmentIndex: s?.currentSegmentIndex,
-            totalSegmentCount: s?.totalSegmentCount,
-            decodedFrames: s?.decodedFrames,
-            droppedFrames: s?.droppedFrames,
-          });
-          return;
-        }
-        tsDiag(`mpegts.${name}`, info);
-        if (name === 'ERROR' && !this.destroyed && this.currentMode === 'live' && !this.detectedHevc) {
-          this.scheduleRetry();
+      // ★ 保留 2026-12-13 追帧失控修复：
+      //   liveBufferLatencyChasing / liveSync 继续关闭，避免 3~8 倍速狂奔。
+      //   stashInitialSize 2MB、autoCleanup 60/30 保留，保证直播初始缓冲足够。
+      const playerConfig = {
+        enableWorker: true,
+        enableWorkerForMSE: false,
+
+        enableStashBuffer: true,
+        stashInitialSize: 2 * 1024 * 1024,
+
+        lazyLoad: false,
+
+        liveSync: false,
+        liveBufferLatencyChasing: false,
+        liveBufferLatencyChasingOnPaused: false,
+
+        accurateSeek: false,
+
+        autoCleanupSourceBuffer: true,
+        autoCleanupMaxBackwardDuration: 60,
+        autoCleanupMinBackwardDuration: 30,
+
+        deferLoadAfterSourceOpen: true,
+        fixAudioTimestampGap: true,
+        reuseRedirectedURL: true,
+      };
+
+      const mediaDataSource = {
+        type, url: sourceUrl, isLive: mode === 'live',
+        hasAudio: true, hasVideo: true,
+      };
+      tsDiag('mpegts.create', {
+        mediaDataSource: { ...mediaDataSource, url: redactUrl(sourceUrl) },
+        playerConfig,
+      });
+
+      const player = mpegts.createPlayer(mediaDataSource, playerConfig);
+      this.mpegtsPlayer = player;
+      player.attachMediaElement(this.video);
+      player.load();
+      try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
+
+      // ★ H.265 极保守 fail-fast：仅当 readyState 持续 5 秒为 0 才中断。
+      this.detectedHevc = false;
+      player.on((mpegts.Events as any)?.MEDIA_INFO, (info: any) => {
+        tsDiag('mpegts.MEDIA_INFO', info);
+        const codec = String(info?.videoCodec || '');
+        if (codec.startsWith('hvc1') || codec.startsWith('hev1')) {
+          this.detectedHevc = true;
+          tsDiag('h265.detected', { codec });
+          this.hevcFailTimer = window.setTimeout(() => {
+            if (this.destroyed) return;
+            if (this.video.readyState === 0) {
+              tsDiag('h265.unsupported.failfast', { readyState: this.video.readyState, codec });
+              this.destroyMpegts();
+              this.cb.onVideoError('该 H.265 流当前环境无法解码，请切换其他线路');
+            }
+          }, 5000);
         }
       });
-    }
-    if (!(mpegts.Events as any)?.ERROR) {
-      player.on('error', (info: unknown) => {
-        tsDiag('mpegts.ERROR(fallback)', info);
-        if (!this.destroyed && this.currentMode === 'live' && !this.detectedHevc) this.scheduleRetry();
-      });
+
+      const diagEvents = ['ERROR', 'LOADING_COMPLETE', 'RECOVERED_EARLY_EOF', 'STATISTICS_INFO', 'LOG'];
+      for (const name of diagEvents) {
+        const ev = (mpegts.Events as any)?.[name];
+        if (!ev) continue;
+        player.on(ev, (info: unknown) => {
+          if (name === 'STATISTICS_INFO') {
+            const s: any = info;
+            tsDiag(`mpegts.${name}`, {
+              speed: s?.speed,
+              loaderType: s?.loaderType,
+              currentSegmentIndex: s?.currentSegmentIndex,
+              totalSegmentCount: s?.totalSegmentCount,
+              decodedFrames: s?.decodedFrames,
+              droppedFrames: s?.droppedFrames,
+            });
+            return;
+          }
+          tsDiag(`mpegts.${name}`, info);
+          if (name === 'ERROR' && !this.destroyed && this.currentMode === 'live' && !this.detectedHevc) {
+            this.scheduleRetry();
+          }
+        });
+      }
+      if (!(mpegts.Events as any)?.ERROR) {
+        player.on('error', (info: unknown) => {
+          tsDiag('mpegts.ERROR(fallback)', info);
+          if (!this.destroyed && this.currentMode === 'live' && !this.detectedHevc) this.scheduleRetry();
+        });
+      }
+
+      this.startDiagnostics();
+      this.startWatchdog();
+    } catch (e) {
+      tsDiag('mpegts.playMpegts.throw', e);
+      this.playNative(sourceUrl);
     }
   }
 
@@ -765,14 +443,6 @@ class LiveEngine {
     this.watchdogTimer = window.setInterval(() => {
       if (this.destroyed) return;
       if (this.currentMode !== 'live') return;
-
-      // 缓冲上限控制：防止 buffered.end 无限增长（日志里 88.ts 曾到 43s）
-      if (this.segmentProvider) {
-        const ahead = bufferAhead(v);
-        if (ahead > 10) this.segmentProvider.pause();
-        else if (ahead < 4) this.segmentProvider.resume();
-      }
-
       if (v.paused) { this.stuckSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
         this.stuckSeconds += 1;
@@ -809,7 +479,6 @@ class LiveEngine {
     const url = this.currentUrl;
     const kind = this.currentKind;
 
-    // hls 优先轻量恢复
     if (kind === 'hls' && this.hls) {
       try {
         this.hls.stopLoad();
@@ -819,10 +488,10 @@ class LiveEngine {
       } catch { /* fallthrough */ }
     }
 
-    this.teardownPlayback();
+    this.teardown();
     if (kind === 'hls') this.playHls(url);
-    else if (kind === 'flv') void this.playMpegts('flv', url, 'live', false);
-    else if (kind === 'ts') this.playTs(url);
+    else if (kind === 'flv') void this.playMpegts('flv', url, 'live');
+    else if (kind === 'ts') void this.playMpegts('mpegts', url, 'live');
     else if (kind === 'native') this.playNative(url);
     else this.playHls(url);
   }
@@ -874,11 +543,6 @@ class LiveEngine {
   }
 
   // ---------- 清理 ----------
-  private safePlay() {
-    const p = this.video.play();
-    if (p && typeof p.catch === 'function') p.catch((e: unknown) => tsDiag('video.play.reject', e));
-  }
-
   private destroyHls() {
     if (this.hls) {
       try { this.hls.destroy(); } catch { /* ignore */ }
@@ -894,39 +558,26 @@ class LiveEngine {
       try { this.mpegtsPlayer.destroy(); } catch { /* ignore */ }
       this.mpegtsPlayer = null;
     }
-    if (this.segmentProvider) {
-      this.segmentProvider.destroy();
-      this.segmentProvider = null;
-    }
   }
 
-  private teardownPlayback() {
+  /** 只清理播放器，不动 video 事件 */
+  private teardown() {
     this.destroyHls();
     this.destroyMpegts();
     this.detectedHevc = false;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
+  /** 彻底销毁，包括 video 事件 */
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
-    this.token++;
     tsDiag('player.unmount', { url: redactUrl(this.currentUrl) });
-    this.teardownPlayback();
-    for (const [name, fn] of this.boundVideoListeners) {
-      this.video.removeEventListener(name, fn);
+    this.teardown();
+    for (const [n, fn] of this.boundVideoListeners) {
+      this.video.removeEventListener(n, fn);
     }
     this.boundVideoListeners = [];
-  }
-}
-
-function bufferAhead(v: HTMLVideoElement): number {
-  try {
-    const b = v.buffered;
-    if (!b.length) return 0;
-    return Math.max(0, b.end(b.length - 1) - v.currentTime);
-  } catch {
-    return 0;
   }
 }
 
@@ -948,7 +599,7 @@ function LiveVideoPlayer({
   const cbRef = useRef({ onVideoError, onModeDetected });
   cbRef.current = { onVideoError, onModeDetected };
 
-  // 引擎只创建一次，video 事件也只绑定一次
+  // engine 只创建一次，video 事件只绑一次
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
@@ -963,7 +614,7 @@ function LiveVideoPlayer({
     };
   }, []);
 
-  // URL 变化只通知 engine：同族分片只入队，不重建
+  // URL 变化只通知 engine
   useEffect(() => {
     if (!url) return;
     void engineRef.current?.switchTo(url);
@@ -1281,7 +932,7 @@ export default function LivePage() {
         <button
           type="button"
           onClick={handleCopyDiag}
-          title="复制最近 800 条 TS 诊断日志到剪贴板，同时 DevTools Console 里也能看到"
+          title="复制最近 800 条 TS 诊断日志到剪贴板"
           style={{
             marginLeft: 12, padding: '2px 10px', borderRadius: 4,
             border: '1px solid #555', background: diagCopied ? '#2e7d32' : '#333',
@@ -1318,7 +969,7 @@ export default function LivePage() {
                     className={`tag ${c.name === channelName ? 'active' : ''}`}
                     onClick={() => pickChannel(curGroup, c.name, 0, groups)}
                     onDoubleClick={() => openPrograms(c)}
-                    title="双击查看完整节目单（独立窗口，可拖到屏幕任意位置）"
+                    title="双击查看完整节目单"
                   >
                     {c.name}
                   </span>
@@ -1347,7 +998,7 @@ export default function LivePage() {
                   className="live-epg"
                   onClick={() => openPrograms(curChannel)}
                   style={{ cursor: 'pointer' }}
-                  title="点击查看完整节目单（独立窗口，可拖到屏幕任意位置）"
+                  title="点击查看完整节目单"
                 >
                   {curEpg.current && (
                     <span className="live-epg-now">
