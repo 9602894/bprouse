@@ -1,12 +1,11 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-14（回退到可播放版 + LiveEngine 稳定 video）
-//   · 上一版 customLoader 方案在你的 mpegts.js 版本下不能播放：
-//     customLoader 被放进 mediaDataSource（应在 playerConfig），或 mpegts.js 不支持。
-//     表现：mpegts.create 后 3~30ms 立即 NetworkError，3 秒重试循环，永远黑屏。
-//   · 本版回退到 2026-12-13 追帧失控修复版的播放逻辑，保证能播放。
-//   · 引入 LiveEngine 稳定 video 元素，URL 变化不再让 React 重建播放器链路。
-//   · 保留：追帧关闭、看门狗 10s、H.265 极保守 fail-fast、URL 脱敏、TS 诊断。
-//   · 移除：customLoader、SegmentProvider、SegmentLoader、blob URL、预加载。
+// ★ 2026-12-14（流畅度优化版）：
+//   · 保留已验证可播放的架构：LiveEngine 稳定 video，URL 变化只切播放器，不重建 video 元素。
+//   · 保留 2026-12-13 追帧失控修复：liveBufferLatencyChasing / liveSync 继续关闭。
+//   · 新增：首帧超时 6s（针对 85.ts 这种服务端 TTFB 7s 的分片）、watchdog 10s→6s、
+//           同族分片复用探测结果、H.265 fail-fast 只提示不中断、
+//           autoCleanup 60/30→30/10、stashInitialSize 2MB→1MB、
+//           极保守 playbackRate 缓冲追赶（只在缓冲 >8s 时 1.05x，<3s 恢复 1x）。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -68,7 +67,6 @@ function tsDiagCopyAll(): string {
   return text;
 }
 
-/** 日志脱敏：把 /live/<user>/<pass>/ 中间段替换成 *** */
 function redactUrl(url: string): string {
   try {
     const u = new URL(url);
@@ -80,6 +78,19 @@ function redactUrl(url: string): string {
     return `${u.origin}${u.pathname}`;
   } catch {
     return String(url).replace(/\/live\/[^/]+\/[^/]+\//, '/live/***/***/');
+  }
+}
+
+/** 分片族 key：.../85.ts、.../86.ts 归为同一族，同族切换只换播放器不重探测 */
+function tsFamilyKey(url: string): string | null {
+  try {
+    const u = new URL(url);
+    const m = u.pathname.match(/^(.*\/)\d+\.ts$/i);
+    if (!m) return null;
+    return `${u.origin}${m[1]}#.ts`;
+  } catch {
+    const m = String(url).match(/^(.*\/)\d+\.ts(?:\?|#|$)/i);
+    return m ? `${m[1]}#.ts` : null;
   }
 }
 
@@ -143,9 +154,13 @@ class StreamDetector {
   }
 }
 
-async function detectPlaybackSource(
-  url: string,
-): Promise<{ kind: MediaKind; mode: PlaybackMode; reason: string }> {
+interface DetectedSource {
+  kind: MediaKind;
+  mode: PlaybackMode;
+  reason: string;
+}
+
+async function detectPlaybackSource(url: string): Promise<DetectedSource> {
   const hint = containerHintForUrl(url);
   const urlKind = StreamDetector.detectByUrl(url);
   const isProbe = isHlsProbeCandidate(url);
@@ -175,13 +190,19 @@ async function detectPlaybackSource(
 }
 
 // ============================================================================
-// ===== LiveEngine：稳定 video 元素，每次 URL 变化只重建播放器 =====
+// ===== LiveEngine：稳定 video，URL 变化只切播放器 =====
 // ============================================================================
 
 interface EngineCallbacks {
   onVideoError: (msg: string) => void;
   onModeDetected?: (mode: PlaybackMode, reason: string) => void;
 }
+
+const FIRST_FRAME_TIMEOUT_MS = 6000;
+const WATCHDOG_STUCK_SECONDS = 6;
+const CATCHUP_HIGH_WATER = 8;   // 缓冲 >8s 时轻推速度
+const CATCHUP_LOW_WATER = 3;    // 缓冲 <3s 时恢复正常
+const CATCHUP_RATE = 1.05;      // 极保守，不是追帧，只是消耗过多缓冲
 
 class LiveEngine {
   private video: HTMLVideoElement;
@@ -196,15 +217,21 @@ class LiveEngine {
   private diagTimer: number | null = null;
   private watchdogTimer: number | null = null;
   private hevcFailTimer: number | null = null;
+  private firstFrameTimer: number | null = null;
 
   private currentUrl = '';
+  private currentFamily = '';
   private currentKind: MediaKind = 'unknown';
   private currentMode: PlaybackMode = 'live';
   private detectedHevc = false;
 
+  // 同族分片复用探测结果
+  private detectedByFamily = new Map<string, DetectedSource>();
+
   private lastWatchdogTime = 0;
   private stuckSeconds = 0;
   private diagTick = 0;
+  private firstMetaSeen = false;
 
   private boundVideoListeners: Array<[string, EventListener]> = [];
 
@@ -214,28 +241,34 @@ class LiveEngine {
     this.bindVideoEvents();
   }
 
-  // ---------- 对外：切到新 URL ----------
   async switchTo(url: string): Promise<void> {
     if (this.destroyed || !url) return;
     this.currentUrl = url;
+    this.currentFamily = tsFamilyKey(url) ?? url;
     this.teardown();
     tsDiag('player.mount', { url: redactUrl(url) });
 
-    const { kind, mode, reason } = await detectPlaybackSource(url);
-    if (this.destroyed) return;
+    // ★ 同族分片复用探测结果：85→86→87 只差文件名，不必每片都 probe
+    let detected = this.detectedByFamily.get(this.currentFamily);
+    if (!detected) {
+      detected = await detectPlaybackSource(url);
+      if (this.destroyed) return;
+      this.detectedByFamily.set(this.currentFamily, detected);
+    } else {
+      tsDiag('probe.reuse', { family: this.currentFamily, kind: detected.kind, mode: detected.mode });
+    }
 
-    this.currentKind = kind;
-    this.currentMode = mode;
-    this.cb.onModeDetected?.(mode, reason);
+    this.currentKind = detected.kind;
+    this.currentMode = detected.mode;
+    this.cb.onModeDetected?.(detected.mode, detected.reason);
 
-    if (kind === 'hls') this.playHls(url);
-    else if (kind === 'flv') void this.playMpegts('flv', url, mode);
-    else if (kind === 'ts') void this.playMpegts('mpegts', url, mode);
-    else if (kind === 'native') this.playNative(url);
+    if (detected.kind === 'hls') this.playHls(url);
+    else if (detected.kind === 'flv') void this.playMpegts('flv', url, detected.mode);
+    else if (detected.kind === 'ts') void this.playMpegts('mpegts', url, detected.mode);
+    else if (detected.kind === 'native') this.playNative(url);
     else this.playHls(url);
   }
 
-  // ---------- 播放器实现 ----------
   private safePlay() {
     const p = this.video.play();
     if (p && typeof p.catch === 'function') p.catch((e: unknown) => tsDiag('video.play.reject', e));
@@ -296,6 +329,7 @@ class LiveEngine {
 
   private async playMpegts(type: 'flv' | 'mpegts', sourceUrl: string, mode: PlaybackMode) {
     this.destroyMpegts();
+    this.firstMetaSeen = false;
     try {
       const mod = await import(/* @vite-ignore */ 'mpegts.js').catch((e: unknown) => {
         tsDiag('mpegts.import.fail', e);
@@ -309,15 +343,14 @@ class LiveEngine {
         return;
       }
 
-      // ★ 保留 2026-12-13 追帧失控修复：
-      //   liveBufferLatencyChasing / liveSync 继续关闭，避免 3~8 倍速狂奔。
-      //   stashInitialSize 2MB、autoCleanup 60/30 保留，保证直播初始缓冲足够。
+      // ★ 保留追帧失控修复：liveSync / liveBufferLatencyChasing 关闭
+      // ★ 缓冲窗口收紧：autoCleanup 60/30 → 30/10；stash 2MB → 1MB（首帧更快）
       const playerConfig = {
         enableWorker: true,
         enableWorkerForMSE: false,
 
         enableStashBuffer: true,
-        stashInitialSize: 2 * 1024 * 1024,
+        stashInitialSize: 1 * 1024 * 1024,
 
         lazyLoad: false,
 
@@ -328,8 +361,8 @@ class LiveEngine {
         accurateSeek: false,
 
         autoCleanupSourceBuffer: true,
-        autoCleanupMaxBackwardDuration: 60,
-        autoCleanupMinBackwardDuration: 30,
+        autoCleanupMaxBackwardDuration: 30,
+        autoCleanupMinBackwardDuration: 10,
 
         deferLoadAfterSourceOpen: true,
         fixAudioTimestampGap: true,
@@ -351,20 +384,32 @@ class LiveEngine {
       player.load();
       try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
 
-      // ★ H.265 极保守 fail-fast：仅当 readyState 持续 5 秒为 0 才中断。
+      // ★ 首帧超时：mpegts.create 后 6s 没 MEDIA_INFO 就重试。
+      //   针对 85.ts 这种服务端 TTFB 7s 的分片，6s 触发重试，避免 watchdog 再等 6s。
+      this.clearFirstFrameTimer();
+      this.firstFrameTimer = window.setTimeout(() => {
+        if (this.destroyed || this.firstMetaSeen) return;
+        tsDiag('mpegts.firstFrame.timeout', { elapsed: FIRST_FRAME_TIMEOUT_MS, url: redactUrl(sourceUrl) });
+        this.scheduleRetry();
+      }, FIRST_FRAME_TIMEOUT_MS);
+
+      // ★ H.265 极保守 fail-fast：5 秒 readyState=0 才判定。但只提示不中断，
+      //   因为日志里 86.ts H.265 实际 droppedFrames=0，硬中断会误杀。
       this.detectedHevc = false;
       player.on((mpegts.Events as any)?.MEDIA_INFO, (info: any) => {
+        this.firstMetaSeen = true;
+        this.clearFirstFrameTimer();
         tsDiag('mpegts.MEDIA_INFO', info);
         const codec = String(info?.videoCodec || '');
         if (codec.startsWith('hvc1') || codec.startsWith('hev1')) {
           this.detectedHevc = true;
           tsDiag('h265.detected', { codec });
+          this.clearHevcTimer();
           this.hevcFailTimer = window.setTimeout(() => {
             if (this.destroyed) return;
             if (this.video.readyState === 0) {
-              tsDiag('h265.unsupported.failfast', { readyState: this.video.readyState, codec });
-              this.destroyMpegts();
-              this.cb.onVideoError('该 H.265 流当前环境无法解码，请切换其他线路');
+              tsDiag('h265.unsupported.warn', { readyState: this.video.readyState, codec });
+              this.cb.onVideoError('该 H.265 流可能无法解码，若黑屏请切换其他线路');
             }
           }, 5000);
         }
@@ -408,15 +453,28 @@ class LiveEngine {
     }
   }
 
+  private clearFirstFrameTimer() {
+    if (this.firstFrameTimer != null) {
+      window.clearTimeout(this.firstFrameTimer);
+      this.firstFrameTimer = null;
+    }
+  }
+  private clearHevcTimer() {
+    if (this.hevcFailTimer != null) {
+      window.clearTimeout(this.hevcFailTimer);
+      this.hevcFailTimer = null;
+    }
+  }
+
   // ---------- 诊断 / 看门狗 ----------
   private startDiagnostics() {
     if (this.diagTimer != null) { window.clearInterval(this.diagTimer); this.diagTimer = null; }
     this.diagTick = 0;
     const v = this.video;
+    // 采样频率 1s → 2s，减少日志噪音
     this.diagTimer = window.setInterval(() => {
       if (this.destroyed) return;
       this.diagTick++;
-      if (this.diagTick > 30 && this.diagTick % 2 !== 0) return;
       const buf: Array<{ start: number; end: number }> = [];
       try {
         for (let i = 0; i < v.buffered.length; i++) {
@@ -429,9 +487,10 @@ class LiveEngine {
         paused: v.paused,
         currentTime: +v.currentTime.toFixed(2),
         buffered: buf,
+        playbackRate: +v.playbackRate.toFixed(2),
         error: v.error ? { code: v.error.code, message: v.error.message } : null,
       });
-    }, 1000);
+    }, 2000);
   }
 
   private startWatchdog() {
@@ -443,11 +502,33 @@ class LiveEngine {
     this.watchdogTimer = window.setInterval(() => {
       if (this.destroyed) return;
       if (this.currentMode !== 'live') return;
+
+      // ★ 极保守缓冲追赶：只在缓冲过大时 1.05x 轻推，不是追帧
+      //   触发条件：buffered > 8s 且还在持续收数据
+      try {
+        const b = v.buffered;
+        if (b.length) {
+          const ahead = b.end(b.length - 1) - v.currentTime;
+          if (ahead > CATCHUP_HIGH_WATER && !v.paused && v.playbackRate === 1) {
+            v.playbackRate = CATCHUP_RATE;
+            tsDiag('catchup.start', { ahead: +ahead.toFixed(2), rate: CATCHUP_RATE });
+          } else if (ahead < CATCHUP_LOW_WATER && v.playbackRate !== 1) {
+            v.playbackRate = 1;
+            tsDiag('catchup.stop', { ahead: +ahead.toFixed(2) });
+          }
+        }
+      } catch { /* ignore */ }
+
+      // ★ watchdog 10s → 6s：85.ts 这种 8s 首帧的分片，10s 太长
       if (v.paused) { this.stuckSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
         this.stuckSeconds += 1;
-        if (this.stuckSeconds >= 10) {
-          tsDiag('watchdog.stuck10s', { currentTime: +v.currentTime.toFixed(2), readyState: v.readyState });
+        if (this.stuckSeconds >= WATCHDOG_STUCK_SECONDS) {
+          tsDiag('watchdog.stuck', {
+            seconds: WATCHDOG_STUCK_SECONDS,
+            currentTime: +v.currentTime.toFixed(2),
+            readyState: v.readyState,
+          });
           this.stuckSeconds = 0;
           this.scheduleRetry();
         }
@@ -522,9 +603,13 @@ class LiveEngine {
     const onWaiting = () => tsDiag('video.event.waiting');
     const onStalled = () => tsDiag('video.event.stalled');
     const onSuspend = () => tsDiag('video.event.suspend');
-    const onLoadedMetadata = () => tsDiag('video.event.loadedmetadata', {
-      duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight,
-    });
+    const onLoadedMetadata = () => {
+      this.firstMetaSeen = true;
+      this.clearFirstFrameTimer();
+      tsDiag('video.event.loadedmetadata', {
+        duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight,
+      });
+    };
     const onCanPlay = () => tsDiag('video.event.canplay');
 
     const list: Array<[string, EventListener]> = [
@@ -553,14 +638,16 @@ class LiveEngine {
   private destroyMpegts() {
     if (this.diagTimer != null) { window.clearInterval(this.diagTimer); this.diagTimer = null; }
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
-    if (this.hevcFailTimer != null) { window.clearTimeout(this.hevcFailTimer); this.hevcFailTimer = null; }
+    this.clearFirstFrameTimer();
+    this.clearHevcTimer();
     if (this.mpegtsPlayer) {
       try { this.mpegtsPlayer.destroy(); } catch { /* ignore */ }
       this.mpegtsPlayer = null;
     }
+    // 恢复播放速率，避免影响下一个分片
+    try { this.video.playbackRate = 1; } catch { /* ignore */ }
   }
 
-  /** 只清理播放器，不动 video 事件 */
   private teardown() {
     this.destroyHls();
     this.destroyMpegts();
@@ -568,7 +655,6 @@ class LiveEngine {
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
-  /** 彻底销毁，包括 video 事件 */
   destroy() {
     if (this.destroyed) return;
     this.destroyed = true;
@@ -582,7 +668,7 @@ class LiveEngine {
 }
 
 // ============================================================================
-// ===== LiveVideoPlayer：只负责把 url 交给 engine =====
+// ===== LiveVideoPlayer =====
 // ============================================================================
 
 function LiveVideoPlayer({
@@ -599,7 +685,6 @@ function LiveVideoPlayer({
   const cbRef = useRef({ onVideoError, onModeDetected });
   cbRef.current = { onVideoError, onModeDetected };
 
-  // engine 只创建一次，video 事件只绑一次
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
@@ -614,7 +699,6 @@ function LiveVideoPlayer({
     };
   }, []);
 
-  // URL 变化只通知 engine
   useEffect(() => {
     if (!url) return;
     void engineRef.current?.switchTo(url);
@@ -632,7 +716,7 @@ function LiveVideoPlayer({
 }
 
 // ============================================================================
-// ===== LivePage 主体（业务逻辑保持原样） =====
+// ===== LivePage 主体 =====
 // ============================================================================
 
 export default function LivePage() {
