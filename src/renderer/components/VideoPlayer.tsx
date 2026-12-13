@@ -286,6 +286,12 @@ interface VideoPlayerProps {
    *   主窗口里的直播/WebDAV 播放保持纯 HTML5，不显示内核切换入口）。
    */
   allowMpv?: boolean;
+  /**
+   * ★ 2026-12-13：播放/解码出错回调。
+   *   外层 PlayerPage 用它实现「自动刷新当前集 + 更新播放历史」：
+   *   触发后外层会重新 client.play 当前集（拿新直链）并重写历史，最多 3 次。
+   */
+  onError?: () => void;
 }
 
 /** ★ 2026-09-28（用户要求）：控制条图标的「长按开面板」手势状态 */
@@ -700,6 +706,9 @@ export default function VideoPlayer(props: VideoPlayerProps) {
   const onNextRef = useRef(onNext);
   canNextRef.current = canNext;
   onNextRef.current = onNext;
+  /** ★ 2026-12-13：错误回调的 ref（供 event 闭包读最新值，避免 props 闭包过期） */
+  const onErrorRef = useRef(props.onError);
+  onErrorRef.current = props.onError;
   const clearAuto = useCallback(() => {
     if (autoTimerRef.current) {
       clearInterval(autoTimerRef.current);
@@ -1390,6 +1399,8 @@ export default function VideoPlayer(props: VideoPlayerProps) {
     // ★ 2026-10-08：4K/HEVC 等 Chromium 解不了的形态 → 「自动」偏好下直接改走 mpv（不再上屏误报源不可用）
     if (tryMpvFallback()) return;
     setErr('播放出错：视频加载失败或源不可用');
+    // ★ 2026-12-13：通知外层自动刷新当前集 + 更新历史
+    onErrorRef.current?.();
   };
   const onEnded = () => {
     // ★ 自动下一集：有下一集 → 5 秒倒计时可取消；否则（最后一集）只提示已播完
@@ -1490,6 +1501,8 @@ export default function VideoPlayer(props: VideoPlayerProps) {
           setErr(
             `HLS 播放失败：${hlsErrText(d.type, d.details)}` + (retried ? `（已自动重试 ${retried} 次）` : ''),
           );
+          // ★ 2026-12-13：HLS 自愈用尽仍失败 → 通知外层自动刷新当前集 + 更新历史
+          onErrorRef.current?.();
         });
       } else {
         setErr('当前环境不支持 HLS 播放');
@@ -1510,6 +1523,12 @@ export default function VideoPlayer(props: VideoPlayerProps) {
         // ★ 实时网速（KB/s）
         p.on(mpegts.Events.STATISTICS_INFO, (info: { currentSpeed?: number }) => {
           if (info && info.currentSpeed != null && info.currentSpeed > 0) reportKBps(info.currentSpeed);
+        });
+        // ★ 2026-12-13：FLV/TS 拉流失败 → 通知外层刷新当前集 + 更新历史
+        p.on(mpegts.Events.ERROR, () => {
+          if (tryMpvFallback()) return;
+          setErr('FLV/TS 播放出错：拉流失败或源不可用');
+          onErrorRef.current?.();
         });
         const keepPaused = handoffRef.current?.url === url && handoffRef.current.paused;
         if (keepPaused) {
@@ -1694,6 +1713,8 @@ export default function VideoPlayer(props: VideoPlayerProps) {
         clearAuto();
         setMpvErr(`视频流无法解析（${st.error}）—可换线路或切回内置内核重试`);
         setLoading(false);
+        // ★ 2026-12-13：通知外层自动刷新当前集 + 更新历史
+        onErrorRef.current?.();
       }
       if (st.eof && !st.error && !eofFired) {
         eofFired = true;
@@ -1703,12 +1724,16 @@ export default function VideoPlayer(props: VideoPlayerProps) {
         if (!st.playbackStarted) {
           setMpvErr('视频流无法解析（分片读取失败）—— 可换线路或切回内置内核重试');
           setLoading(false);
+          // ★ 2026-12-13：从未真正播起来就报 EOF → 视为出错，通知外层刷新 + 写历史
+          onErrorRef.current?.();
         } else if (canNextRef.current && onNextRef.current) startCountdown();
         else setEndAll(true);
       }
       if (st.exited) {
         setMpvErr('MPV 进程已退出（可切回内置内核重试）');
         setLoading(false);
+        // ★ 2026-12-13：进程退出也算出错 → 通知外层刷新当前集
+        onErrorRef.current?.();
       }
     };
 
@@ -1725,6 +1750,8 @@ export default function VideoPlayer(props: VideoPlayerProps) {
         if (!alive) return;
         setMpvErr(`MPV 内核启动失败：${e instanceof Error ? e.message : String(e)}（可切回内置内核）`);
         setLoading(false);
+        // ★ 2026-12-13：启动失败也算出错 → 通知外层刷新当前集
+        onErrorRef.current?.();
       });
 
     return () => {
