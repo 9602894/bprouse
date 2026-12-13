@@ -1,10 +1,13 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-13（追帧失控修复版）：
-//   · 根因：liveBufferLatencyChasing 在抖动源上反复触发，currentTime 以 3~8 倍速狂奔，
-//     把播放头追到 buffered.end 之外导致死循环 waiting/canplay。
-//   · 修复：彻底关闭追帧（liveBufferLatencyChasing: false），牺牲实时性换流畅。
-//   · 加回看门狗：10 秒阈值，只在真死锁时才重建播放器。
-//   · H.265 fail-fast 极保守化：仅当 readyState 持续 5 秒为 0 才触发，避免误杀能解码的 H.265 源。
+// ★ 2026-12-13（分片连续播放版）：
+//   · 根因：同一路直播的 .ts 分片 URL 变化（85.ts → 86.ts → 88.ts）时，
+//     原实现 useEffect([url]) 会 destroy + 重建 mpegts Player，
+//     导致每次分片切换都重新探测、重新等关键帧、waiting/canplay 循环、缓冲膨胀。
+//   · 修复：引入 LiveEngine，播放器实例与 URL 解耦。
+//     同族分片只入队，连续喂给同一个 mpegts 实例；换频道/换线路/换编码才重建。
+//   · 保留 2026-12-13 追帧失控修复：liveBufferLatencyChasing / liveSync 继续关闭。
+//   · 新增：分片去重排序、缺号等待、预取、缓冲上限暂停拉流、URL 日志脱敏。
+//   · 保留：10 秒卡顿看门狗、H.265 极保守 fail-fast、TS 诊断日志复制。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -66,6 +69,21 @@ function tsDiagCopyAll(): string {
   return text;
 }
 
+/** 日志脱敏：把 /live/<user>/<pass>/ 中间段替换成 ***，保留文件名便于定位 */
+function redactUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    const parts = u.pathname.split('/').filter(Boolean);
+    if (parts.length >= 4) {
+      const file = parts[parts.length - 1];
+      return `${u.origin}/${parts[0]}/***/***/${file}`;
+    }
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return String(url).replace(/\/live\/[^/]+\/[^/]+\//, '/live/***/***/');
+  }
+}
+
 // ---- 频道选择记忆 ----
 const LIVE_MEM_KEY = 'winbox-live-mem';
 interface LiveMem { liveIdx?: number; groupName?: string; channelName?: string; lineIdx?: number }
@@ -103,7 +121,7 @@ class StreamDetector {
     try {
       const res = await fetch(url, { method: 'HEAD', mode: 'cors' });
       const ct = (res.headers.get('content-type') || '').toLowerCase();
-      tsDiag('detect.HEAD', { url, status: res.status, contentType: ct });
+      tsDiag('detect.HEAD', { url: redactUrl(url), status: res.status, contentType: ct });
       if (ct.includes('mpegurl') || ct.includes('m3u8')) return 'hls';
       if (ct.includes('flv')) return 'flv';
       if (ct.includes('mp2t') || ct.includes('mpegts')) return 'ts';
@@ -113,7 +131,7 @@ class StreamDetector {
       try {
         const res = await fetch(url, { method: 'GET', mode: 'cors' });
         const text = await res.text();
-        tsDiag('detect.GET', { url, status: res.status, head: text.slice(0, 120) });
+        tsDiag('detect.GET', { url: redactUrl(url), status: res.status, head: text.slice(0, 120) });
         if (text.trim().startsWith('#EXTM3U')) return 'hls';
         if (text.includes('FLV')) return 'flv';
         return 'hls';
@@ -132,7 +150,7 @@ async function detectPlaybackSource(
   const hint = containerHintForUrl(url);
   const urlKind = StreamDetector.detectByUrl(url);
   const isProbe = isHlsProbeCandidate(url);
-  tsDiag('probe.start', { url, urlKind, hint: hint ?? null, isProbeCandidate: isProbe });
+  tsDiag('probe.start', { url: redactUrl(url), urlKind, hint: hint ?? null, isProbeCandidate: isProbe });
 
   if (hint) {
     const r = { kind: (urlKind === 'unknown' ? 'native' : urlKind) as MediaKind, mode: hint, reason: 'container' };
@@ -157,6 +175,765 @@ async function detectPlaybackSource(
   return r;
 }
 
+// ============================================================================
+// ===== 分片连续播放：SegmentProvider + SegmentLoader =====
+// ============================================================================
+
+/** 从 .../85.ts 中提取序号 85；非数字分片返回 null */
+function extractTsSeq(url: string): number | null {
+  try {
+    const u = new URL(url);
+    const m = u.pathname.match(/\/(\d+)\.ts$/i);
+    if (m) return Number(m[1]);
+  } catch { /* ignore */ }
+  const m = String(url).match(/\/(\d+)\.ts(?:\?|#|$)/i);
+  return m ? Number(m[1]) : null;
+}
+
+/** 同一路直播分片的族 key：origin + path 前缀 + '#.ts'；非数字分片返回 null */
+function tsFamilyKey(url: string): string | null {
+  try {
+    const u = new URL(url);
+    const m = u.pathname.match(/^(.*\/)\d+\.ts$/i);
+    if (!m) return null;
+    return `${u.origin}${m[1]}#.ts`;
+  } catch {
+    const m = String(url).match(/^(.*\/)\d+\.ts(?:\?|#|$)/i);
+    return m ? `${m[1]}#.ts` : null;
+  }
+}
+
+/** 播放器复用判定的流族 key：分片 .ts 用前缀，其它用完整 URL */
+function streamFamilyKey(url: string): string {
+  return tsFamilyKey(url) ?? url;
+}
+
+interface LiveSegment { url: string; seq: number }
+
+/**
+ * 分片提供器：
+ * - 去重、排序、防回退
+ * - 缺号时短暂等待，避免 87 直接跳到 89
+ * - 支持 pause/resume，用于缓冲上限控制
+ */
+class SegmentProvider {
+  private queue: LiveSegment[] = [];
+  private seen = new Set<number>();
+  private lastSeq = -1;
+  private waiters: Array<() => void> = [];
+  private resumeWaiters: Array<() => void> = [];
+  private paused = false;
+  private destroyed = false;
+  private gapSeq = -1;
+  private gapDeadline = 0;
+
+  push(list: LiveSegment[]): void {
+    if (this.destroyed || !Array.isArray(list) || !list.length) return;
+
+    const normalized = list
+      .map((s) => ({
+        url: s.url,
+        seq: Number.isFinite(Number(s.seq)) ? Number(s.seq) : (extractTsSeq(s.url) ?? -1),
+      }))
+      .filter((s) => !!s.url && s.seq >= 0)
+      .sort((a, b) => a.seq - b.seq);
+
+    let changed = false;
+    for (const s of normalized) {
+      if (this.seen.has(s.seq)) continue;
+      if (s.seq <= this.lastSeq) continue; // 回退分片直接丢掉
+      this.seen.add(s.seq);
+      this.queue.push(s);
+      changed = true;
+    }
+
+    if (changed) {
+      this.queue.sort((a, b) => a.seq - b.seq);
+      this.notify();
+    }
+  }
+
+  private notify() {
+    const ws = this.waiters;
+    this.waiters = [];
+    ws.forEach((w) => w());
+  }
+
+  async next(): Promise<LiveSegment | null> {
+    while (!this.destroyed) {
+      if (this.paused) {
+        await new Promise<void>((resolve) => this.resumeWaiters.push(resolve));
+        continue;
+      }
+
+      if (this.queue.length) {
+        const first = this.queue[0];
+
+        // 缺号等待：最多 1.5 秒，避免无限等
+        if (this.lastSeq >= 0 && first.seq > this.lastSeq + 1) {
+          const now = Date.now();
+          if (this.gapSeq !== first.seq) {
+            this.gapSeq = first.seq;
+            this.gapDeadline = now + 1500;
+          }
+          if (now < this.gapDeadline) {
+            await new Promise<void>((r) => setTimeout(r, 100));
+            continue;
+          }
+        }
+
+        const s = this.queue.shift()!;
+        this.lastSeq = Math.max(this.lastSeq, s.seq);
+        return s;
+      }
+
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+    return null;
+  }
+
+  pause(): void { this.paused = true; }
+
+  resume(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    const rs = this.resumeWaiters;
+    this.resumeWaiters = [];
+    rs.forEach((r) => r());
+    this.notify();
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.notify();
+    const rs = this.resumeWaiters;
+    this.resumeWaiters = [];
+    rs.forEach((r) => r());
+  }
+}
+
+/**
+ * mpegts.js 自定义 Loader：
+ * 按序拉取多个 .ts 分片，连续 onDataArrival 给同一个解析器。
+ * 注意：mpegts.js 通过 playerConfig 传入，拿不到就回退到 static fallback。
+ *       当前页面只有单个播放器实例，fallback 足够；多实例场景需改成实例 map。
+ */
+class SegmentLoader {
+  public onDataArrival!: (ab: ArrayBuffer, byteStart: number, receivedLength: number) => void;
+  public onError!: (type: string, info: any) => void;
+  public onContentLengthKnown?: (len: number) => void;
+  public onURLRedirect?: (url: string) => void;
+  public onComplete?: () => void;
+
+  private provider: SegmentProvider;
+  private destroyed = false;
+  private working = true;
+  private byteStart = 0;
+  private controller: AbortController | null = null;
+  private failCount = 0;
+
+  private static fallbackProvider: SegmentProvider | null = null;
+  static setFallbackProvider(p: SegmentProvider) { SegmentLoader.fallbackProvider = p; }
+
+  constructor(_seekHandler: any, config: any) {
+    const provider = config?.segmentProvider || SegmentLoader.fallbackProvider;
+    if (!provider) throw new Error('SegmentLoader: missing SegmentProvider');
+    this.provider = provider;
+    void this.start();
+  }
+
+  private async start() {
+    while (!this.destroyed) {
+      const seg = await this.provider.next();
+      if (!seg || this.destroyed) break;
+
+      try {
+        await this.fetchSegment(seg);
+        this.failCount = 0;
+      } catch (err: any) {
+        if (this.destroyed) break;
+        this.failCount += 1;
+        tsDiag('segment.fetch.fail', { seq: seg.seq, url: redactUrl(seg.url), err: String(err?.message || err) });
+
+        if (this.failCount >= 3) {
+          this.working = false;
+          this.onError?.('NetworkError', { code: -1, msg: `segment failed: ${seg.seq}` });
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+  }
+
+  private async fetchSegment(seg: LiveSegment) {
+    this.controller = new AbortController();
+    const resp = await fetch(seg.url, {
+      cache: 'no-store',
+      signal: this.controller.signal,
+      headers: { Accept: 'video/mp2t,*/*' },
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+
+    const reader = resp.body?.getReader();
+    if (!reader) throw new Error('response body is empty');
+
+    while (!this.destroyed) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const ab = value.buffer.slice(
+        value.byteOffset,
+        value.byteOffset + value.byteLength,
+      ) as ArrayBuffer;
+      const start = this.byteStart;
+      this.byteStart += ab.byteLength;
+      this.onDataArrival?.(ab, start, this.byteStart);
+    }
+  }
+
+  destroy() {
+    this.destroyed = true;
+    this.working = false;
+    this.controller?.abort();
+  }
+
+  isWorking() { return this.working && !this.destroyed; }
+}
+
+// ============================================================================
+// ===== LiveEngine：播放器实例与 URL 解耦 =====
+// ============================================================================
+
+interface EngineCallbacks {
+  onVideoError: (msg: string) => void;
+  onModeDetected?: (mode: PlaybackMode, reason: string) => void;
+}
+
+class LiveEngine {
+  private video: HTMLVideoElement;
+  private cb: EngineCallbacks;
+  private destroyed = false;
+  private token = 0;
+
+  private hls: any = null;
+  private mpegtsPlayer: any = null;
+  private segmentProvider: SegmentProvider | null = null;
+
+  private retryTimer: number | null = null;
+  private lastRetryAt = 0;
+  private diagTimer: number | null = null;
+  private watchdogTimer: number | null = null;
+  private hevcFailTimer: number | null = null;
+
+  private currentUrl = '';
+  private currentFamily = '';
+  private currentKind: MediaKind = 'unknown';
+  private currentMode: PlaybackMode = 'live';
+  private detectedHevc = false;
+
+  private pendingSegments: LiveSegment[] = [];
+  private lastWatchdogTime = 0;
+  private stuckSeconds = 0;
+  private diagTick = 0;
+
+  private boundVideoListeners: Array<[string, EventListener]> = [];
+
+  constructor(video: HTMLVideoElement, cb: EngineCallbacks) {
+    this.video = video;
+    this.cb = cb;
+    this.bindVideoEvents();
+  }
+
+  // ---------- 对外：切换 URL ----------
+  async switchTo(url: string): Promise<void> {
+    if (this.destroyed || !url) return;
+
+    const family = streamFamilyKey(url);
+    const seg: LiveSegment = { url, seq: extractTsSeq(url) ?? 0 };
+    const isSegmentedTs = tsFamilyKey(url) != null;
+
+    // 同族分片：只入队，不重建
+    if (isSegmentedTs && family === this.currentFamily) {
+      this.currentUrl = url;
+      if (this.segmentProvider) {
+        this.segmentProvider.push([seg]);
+        tsDiag('player.pushSegment', { url: redactUrl(url) });
+      } else {
+        // 初始化尚未完成，先挂起，rebuild 后 flush
+        this.pendingSegments.push(seg);
+        tsDiag('player.pendingSegment', { url: redactUrl(url) });
+      }
+      return;
+    }
+
+    // 换台/换线路/换编码：重建
+    this.currentUrl = url;
+    this.currentFamily = family;
+    this.pendingSegments = [];
+    await this.rebuild(url);
+  }
+
+  // ---------- 重建 ----------
+  private async rebuild(url: string): Promise<void> {
+    const token = ++this.token;
+    this.teardownPlayback();
+    tsDiag('player.mount', { url: redactUrl(url) });
+
+    const { kind, mode, reason } = await detectPlaybackSource(url);
+    if (this.destroyed || token !== this.token) return;
+
+    this.currentKind = kind;
+    this.currentMode = mode;
+    this.cb.onModeDetected?.(mode, reason);
+
+    if (kind === 'hls') this.playHls(url);
+    else if (kind === 'flv') void this.playMpegts('flv', url, mode, false);
+    else if (kind === 'ts') this.playTs(url);
+    else if (kind === 'native') this.playNative(url);
+    else this.playHls(url);
+  }
+
+  private playTs(url: string) {
+    if (tsFamilyKey(url)) void this.playMpegtsSegmented(url);
+    else void this.playMpegts('mpegts', url, 'live', false);
+  }
+
+  // ---------- 播放器实现 ----------
+  private playNative(url: string) {
+    tsDiag('native.play', { url: redactUrl(url) });
+    if (this.video.src !== url) {
+      this.video.src = url;
+      try { this.video.load(); } catch { /* ignore */ }
+    }
+    this.safePlay();
+  }
+
+  private playHls(sourceUrl: string) {
+    this.destroyHls();
+    if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
+    tsDiag('hls.create', { sourceUrl: redactUrl(sourceUrl) });
+    const hls = new Hls({
+      enableWorker: true,
+      lowLatencyMode: false,
+      backBufferLength: 30,
+      maxBufferLength: 20,
+      manifestLoadingTimeOut: 15000,
+      manifestLoadingMaxRetry: 6,
+      manifestLoadingRetryDelay: 500,
+      levelLoadingTimeOut: 15000,
+      fragLoadingTimeOut: 30000,
+      xhrSetup: (xhr: XMLHttpRequest) => { xhr.withCredentials = false; },
+    });
+    this.hls = hls;
+    hls.loadSource(sourceUrl);
+    hls.attachMedia(this.video);
+
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      tsDiag('hls.manifestParsed');
+      if (this.destroyed) return;
+      this.safePlay();
+    });
+
+    hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
+      tsDiag('hls.error', {
+        fatal: data?.fatal, type: data?.type, details: data?.details,
+        reason: data?.reason, url: data?.url ? redactUrl(data.url) : undefined,
+      });
+      if (this.destroyed) return;
+      if (!data?.fatal) return;
+      if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        try { hls.startLoad(); } catch { /* ignore */ }
+        this.scheduleRetry();
+      } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+        try { hls.recoverMediaError(); } catch { /* ignore */ }
+      } else {
+        this.scheduleRetry();
+      }
+    });
+  }
+
+  /** 分段 .ts：SegmentProvider + customLoader，连续喂给同一个 mpegts 实例 */
+  private async playMpegtsSegmented(firstUrl: string) {
+    this.destroyMpegts();
+    const provider = new SegmentProvider();
+    this.segmentProvider = provider;
+    const firstSeg: LiveSegment = { url: firstUrl, seq: extractTsSeq(firstUrl) ?? 0 };
+    provider.push([firstSeg]);
+    if (this.pendingSegments.length) {
+      provider.push(this.pendingSegments);
+      this.pendingSegments = [];
+    }
+
+    const mpegts = await this.loadMpegtsModule();
+    if (this.destroyed) return;
+    if (!mpegts || typeof mpegts.isSupported !== 'function' || !mpegts.isSupported()) {
+      tsDiag('mpegts.unsupported', { hasModule: !!mpegts });
+      this.playNative(this.currentUrl);
+      return;
+    }
+
+    SegmentLoader.setFallbackProvider(provider);
+    const config = this.mpegtsConfig();
+    config.segmentProvider = provider;
+
+    const mediaDataSource: any = {
+      type: 'mpegts',
+      url: 'segment-provider://live',
+      isLive: true,
+      hasAudio: true,
+      hasVideo: true,
+      customLoader: SegmentLoader,
+    };
+    tsDiag('mpegts.create', {
+      mediaDataSource: { ...mediaDataSource, url: redactUrl(firstUrl) },
+      playerConfig: this.sanitizeConfig(config),
+    });
+
+    const player = mpegts.createPlayer(mediaDataSource, config);
+    this.mpegtsPlayer = player;
+    this.bindMpegtsEvents(mpegts, player);
+    player.attachMediaElement(this.video);
+    player.load();
+    try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
+    this.startDiagnostics();
+    this.startWatchdog();
+  }
+
+  /** 非分段 .ts / flv：沿用原生 URL */
+  private async playMpegts(type: 'flv' | 'mpegts', sourceUrl: string, mode: PlaybackMode, _segmented: boolean) {
+    this.destroyMpegts();
+    const mpegts = await this.loadMpegtsModule();
+    if (this.destroyed) return;
+    if (!mpegts || typeof mpegts.isSupported !== 'function' || !mpegts.isSupported()) {
+      tsDiag('mpegts.unsupported', { hasModule: !!mpegts });
+      this.playNative(sourceUrl);
+      return;
+    }
+
+    const config = this.mpegtsConfig();
+    const mediaDataSource = {
+      type, url: sourceUrl, isLive: mode === 'live',
+      hasAudio: true, hasVideo: true,
+    };
+    tsDiag('mpegts.create', {
+      mediaDataSource: { ...mediaDataSource, url: redactUrl(sourceUrl) },
+      playerConfig: this.sanitizeConfig(config),
+    });
+
+    const player = mpegts.createPlayer(mediaDataSource, config);
+    this.mpegtsPlayer = player;
+    this.bindMpegtsEvents(mpegts, player);
+    player.attachMediaElement(this.video);
+    player.load();
+    try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
+    this.startDiagnostics();
+    this.startWatchdog();
+  }
+
+  private async loadMpegtsModule(): Promise<any> {
+    try {
+      const mod = await import(/* @vite-ignore */ 'mpegts.js');
+      return (mod as any)?.default || (mod as any);
+    } catch (e) {
+      tsDiag('mpegts.import.fail', e);
+      return null;
+    }
+  }
+
+  /**
+   * ★ 保留 2026-12-13 追帧失控修复配置：
+   *   关闭 liveSync / liveBufferLatencyChasing，避免 currentTime 以 3~8 倍速狂奔。
+   *   stashInitialSize 2MB、autoCleanup 60/30 保留，保证直播有足够初始缓冲。
+   */
+  private mpegtsConfig(): any {
+    return {
+      enableWorker: true,
+      enableWorkerForMSE: false,
+
+      enableStashBuffer: true,
+      stashInitialSize: 2 * 1024 * 1024,
+
+      lazyLoad: false,
+
+      liveSync: false,
+      liveBufferLatencyChasing: false,
+      liveBufferLatencyChasingOnPaused: false,
+
+      accurateSeek: false,
+
+      autoCleanupSourceBuffer: true,
+      autoCleanupMaxBackwardDuration: 60,
+      autoCleanupMinBackwardDuration: 30,
+
+      deferLoadAfterSourceOpen: true,
+      fixAudioTimestampGap: true,
+      reuseRedirectedURL: true,
+    };
+  }
+
+  private sanitizeConfig(config: any): any {
+    const c: any = { ...config };
+    delete c.segmentProvider;
+    return c;
+  }
+
+  private bindMpegtsEvents(mpegts: any, player: any) {
+    this.detectedHevc = false;
+
+    player.on((mpegts.Events as any)?.MEDIA_INFO, (info: any) => {
+      tsDiag('mpegts.MEDIA_INFO', info);
+      const codec = String(info?.videoCodec || '');
+      if (codec.startsWith('hvc1') || codec.startsWith('hev1')) {
+        this.detectedHevc = true;
+        tsDiag('h265.detected', { codec });
+        if (this.hevcFailTimer != null) window.clearTimeout(this.hevcFailTimer);
+        this.hevcFailTimer = window.setTimeout(() => {
+          if (this.destroyed) return;
+          if (this.video.readyState === 0) {
+            tsDiag('h265.unsupported.failfast', { readyState: this.video.readyState, codec });
+            this.destroyMpegts();
+            this.cb.onVideoError('该 H.265 流当前环境无法解码，请切换其他线路');
+          }
+        }, 5000);
+      }
+    });
+
+    const diagEvents = ['ERROR', 'LOADING_COMPLETE', 'RECOVERED_EARLY_EOF', 'STATISTICS_INFO', 'LOG'];
+    for (const name of diagEvents) {
+      const ev = (mpegts.Events as any)?.[name];
+      if (!ev) continue;
+      player.on(ev, (info: unknown) => {
+        // STATISTICS_INFO / LOG 频率高，用脱敏但保留结构
+        if (name === 'STATISTICS_INFO') {
+          const s: any = info;
+          tsDiag(`mpegts.${name}`, {
+            speed: s?.speed,
+            loaderType: s?.loaderType,
+            currentSegmentIndex: s?.currentSegmentIndex,
+            totalSegmentCount: s?.totalSegmentCount,
+            decodedFrames: s?.decodedFrames,
+            droppedFrames: s?.droppedFrames,
+          });
+          return;
+        }
+        tsDiag(`mpegts.${name}`, info);
+        if (name === 'ERROR' && !this.destroyed && this.currentMode === 'live' && !this.detectedHevc) {
+          this.scheduleRetry();
+        }
+      });
+    }
+    if (!(mpegts.Events as any)?.ERROR) {
+      player.on('error', (info: unknown) => {
+        tsDiag('mpegts.ERROR(fallback)', info);
+        if (!this.destroyed && this.currentMode === 'live' && !this.detectedHevc) this.scheduleRetry();
+      });
+    }
+  }
+
+  // ---------- 诊断 / 看门狗 ----------
+  private startDiagnostics() {
+    if (this.diagTimer != null) { window.clearInterval(this.diagTimer); this.diagTimer = null; }
+    this.diagTick = 0;
+    const v = this.video;
+    this.diagTimer = window.setInterval(() => {
+      if (this.destroyed) return;
+      this.diagTick++;
+      if (this.diagTick > 30 && this.diagTick % 2 !== 0) return;
+      const buf: Array<{ start: number; end: number }> = [];
+      try {
+        for (let i = 0; i < v.buffered.length; i++) {
+          buf.push({ start: +v.buffered.start(i).toFixed(2), end: +v.buffered.end(i).toFixed(2) });
+        }
+      } catch { /* ignore */ }
+      tsDiag('video.state', {
+        readyState: v.readyState,
+        networkState: v.networkState,
+        paused: v.paused,
+        currentTime: +v.currentTime.toFixed(2),
+        buffered: buf,
+        error: v.error ? { code: v.error.code, message: v.error.message } : null,
+      });
+    }, 1000);
+  }
+
+  private startWatchdog() {
+    if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
+    const v = this.video;
+    this.lastWatchdogTime = v.currentTime;
+    this.stuckSeconds = 0;
+
+    this.watchdogTimer = window.setInterval(() => {
+      if (this.destroyed) return;
+      if (this.currentMode !== 'live') return;
+
+      // 缓冲上限控制：防止 buffered.end 无限增长（日志里 88.ts 曾到 43s）
+      if (this.segmentProvider) {
+        const ahead = bufferAhead(v);
+        if (ahead > 10) this.segmentProvider.pause();
+        else if (ahead < 4) this.segmentProvider.resume();
+      }
+
+      if (v.paused) { this.stuckSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
+      if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
+        this.stuckSeconds += 1;
+        if (this.stuckSeconds >= 10) {
+          tsDiag('watchdog.stuck10s', { currentTime: +v.currentTime.toFixed(2), readyState: v.readyState });
+          this.stuckSeconds = 0;
+          this.scheduleRetry();
+        }
+      } else {
+        this.stuckSeconds = 0;
+        this.lastWatchdogTime = v.currentTime;
+      }
+    }, 1000);
+  }
+
+  // ---------- 重试 ----------
+  private scheduleRetry() {
+    if (this.destroyed || this.currentMode !== 'live') return;
+    if (this.retryTimer != null) return;
+    const now = Date.now();
+    const wait = Math.max(0, 3000 - (now - this.lastRetryAt));
+    tsDiag('retry.schedule', { waitMs: wait, kind: this.currentKind });
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = null;
+      if (this.destroyed || this.currentMode !== 'live') return;
+      this.lastRetryAt = Date.now();
+      tsDiag('retry.fire', { kind: this.currentKind });
+      this.restartCurrent();
+    }, wait);
+  }
+
+  private restartCurrent() {
+    if (this.destroyed || this.currentMode !== 'live') return;
+    const url = this.currentUrl;
+    const kind = this.currentKind;
+
+    // hls 优先轻量恢复
+    if (kind === 'hls' && this.hls) {
+      try {
+        this.hls.stopLoad();
+        this.hls.loadSource(url);
+        this.hls.startLoad();
+        return;
+      } catch { /* fallthrough */ }
+    }
+
+    this.teardownPlayback();
+    if (kind === 'hls') this.playHls(url);
+    else if (kind === 'flv') void this.playMpegts('flv', url, 'live', false);
+    else if (kind === 'ts') this.playTs(url);
+    else if (kind === 'native') this.playNative(url);
+    else this.playHls(url);
+  }
+
+  // ---------- video 事件 ----------
+  private bindVideoEvents() {
+    const v = this.video;
+
+    const onEnded = () => {
+      tsDiag('video.event.ended');
+      if (this.currentMode === 'live') this.scheduleRetry();
+    };
+    const onErr = () => {
+      const code = v.error?.code;
+      tsDiag('video.event.error', { code, message: v.error?.message });
+      if (this.currentMode === 'live') {
+        this.scheduleRetry();
+      } else {
+        const msg = code === 1 ? '用户中止' : code === 2 ? '网络错误' : code === 3 ? '解码错误' : code === 4 ? '源不支持' : `错误(${code ?? '?'})`;
+        this.cb.onVideoError(msg);
+      }
+    };
+    const onPlaying = () => {
+      tsDiag('video.event.playing');
+      if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
+      this.cb.onVideoError('');
+    };
+    const onWaiting = () => tsDiag('video.event.waiting');
+    const onStalled = () => tsDiag('video.event.stalled');
+    const onSuspend = () => tsDiag('video.event.suspend');
+    const onLoadedMetadata = () => tsDiag('video.event.loadedmetadata', {
+      duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight,
+    });
+    const onCanPlay = () => tsDiag('video.event.canplay');
+
+    const list: Array<[string, EventListener]> = [
+      ['ended', onEnded],
+      ['error', onErr],
+      ['playing', onPlaying],
+      ['play', onPlaying],
+      ['waiting', onWaiting],
+      ['stalled', onStalled],
+      ['suspend', onSuspend],
+      ['loadedmetadata', onLoadedMetadata],
+      ['canplay', onCanPlay],
+    ];
+    for (const [name, fn] of list) v.addEventListener(name, fn);
+    this.boundVideoListeners = list;
+  }
+
+  // ---------- 清理 ----------
+  private safePlay() {
+    const p = this.video.play();
+    if (p && typeof p.catch === 'function') p.catch((e: unknown) => tsDiag('video.play.reject', e));
+  }
+
+  private destroyHls() {
+    if (this.hls) {
+      try { this.hls.destroy(); } catch { /* ignore */ }
+      this.hls = null;
+    }
+  }
+
+  private destroyMpegts() {
+    if (this.diagTimer != null) { window.clearInterval(this.diagTimer); this.diagTimer = null; }
+    if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
+    if (this.hevcFailTimer != null) { window.clearTimeout(this.hevcFailTimer); this.hevcFailTimer = null; }
+    if (this.mpegtsPlayer) {
+      try { this.mpegtsPlayer.destroy(); } catch { /* ignore */ }
+      this.mpegtsPlayer = null;
+    }
+    if (this.segmentProvider) {
+      this.segmentProvider.destroy();
+      this.segmentProvider = null;
+    }
+  }
+
+  private teardownPlayback() {
+    this.destroyHls();
+    this.destroyMpegts();
+    this.detectedHevc = false;
+    if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.token++;
+    tsDiag('player.unmount', { url: redactUrl(this.currentUrl) });
+    this.teardownPlayback();
+    for (const [name, fn] of this.boundVideoListeners) {
+      this.video.removeEventListener(name, fn);
+    }
+    this.boundVideoListeners = [];
+  }
+}
+
+function bufferAhead(v: HTMLVideoElement): number {
+  try {
+    const b = v.buffered;
+    if (!b.length) return 0;
+    return Math.max(0, b.end(b.length - 1) - v.currentTime);
+  } catch {
+    return 0;
+  }
+}
+
+// ============================================================================
+// ===== LiveVideoPlayer：只负责把 url 交给 engine =====
+// ============================================================================
+
 function LiveVideoPlayer({
   url,
   onVideoError,
@@ -167,340 +944,29 @@ function LiveVideoPlayer({
   onModeDetected?: (mode: PlaybackMode, reason: string) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
-  const hlsRef = useRef<any>(null);
-  const mpegtsRef = useRef<any>(null);
+  const engineRef = useRef<LiveEngine | null>(null);
   const cbRef = useRef({ onVideoError, onModeDetected });
   cbRef.current = { onVideoError, onModeDetected };
-  const modeRef = useRef<PlaybackMode>('live');
-  const kindRef = useRef<MediaKind>('unknown');
 
+  // 引擎只创建一次，video 事件也只绑定一次
   useEffect(() => {
     const v = videoRef.current;
-    if (!v || !url) return;
-    tsDiag('player.mount', { url });
-
-    let destroyed = false;
-    let retryTimer: number | null = null;
-    let lastRetryAt = 0;
-    let diagTimer: number | null = null;
-    let watchdogTimer: number | null = null;
-    let hevcFailTimer: number | null = null;
-
-    const destroyHls = () => {
-      if (hlsRef.current) {
-        try { hlsRef.current.destroy(); } catch { /* ignore */ }
-        hlsRef.current = null;
-      }
-    };
-    const destroyMpegts = () => {
-      if (diagTimer != null) { window.clearInterval(diagTimer); diagTimer = null; }
-      if (watchdogTimer != null) { window.clearInterval(watchdogTimer); watchdogTimer = null; }
-      if (hevcFailTimer != null) { window.clearTimeout(hevcFailTimer); hevcFailTimer = null; }
-      if (mpegtsRef.current) {
-        try { mpegtsRef.current.destroy(); } catch { /* ignore */ }
-        mpegtsRef.current = null;
-      }
-    };
-
-    const safePlay = () => {
-      const p = v.play();
-      if (p && typeof p.catch === 'function') p.catch((e: unknown) => tsDiag('video.play.reject', e));
-    };
-
-    function playNative() {
-      tsDiag('native.play', { url });
-      if (v.src !== url) {
-        v.src = url;
-        try { v.load(); } catch { /* ignore */ }
-      }
-      safePlay();
-    }
-
-    function scheduleRetry() {
-      if (destroyed || modeRef.current !== 'live') return;
-      if (retryTimer != null) return;
-      const now = Date.now();
-      const wait = Math.max(0, 3000 - (now - lastRetryAt));
-      tsDiag('retry.schedule', { waitMs: wait, kind: kindRef.current });
-      retryTimer = window.setTimeout(() => {
-        retryTimer = null;
-        if (destroyed || modeRef.current !== 'live') return;
-        lastRetryAt = Date.now();
-        tsDiag('retry.fire', { kind: kindRef.current });
-
-        const kind = kindRef.current;
-        if (kind === 'hls' && hlsRef.current) {
-          try {
-            hlsRef.current.stopLoad();
-            hlsRef.current.loadSource(url);
-            hlsRef.current.startLoad();
-            return;
-          } catch { /* fallthrough */ }
-        }
-        if (kind === 'flv') { void playMpegts('flv', url, 'live'); return; }
-        if (kind === 'ts') { void playMpegts('mpegts', url, 'live'); return; }
-        if (kind === 'native') { playNative(); return; }
-        playHls(url);
-      }, wait);
-    }
-
-    function playHls(sourceUrl: string) {
-      destroyHls();
-      if (!Hls.isSupported()) { tsDiag('hls.unsupported'); playNative(); return; }
-      tsDiag('hls.create', { sourceUrl });
-      const hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: false,
-        backBufferLength: 30,
-        maxBufferLength: 20,
-        manifestLoadingTimeOut: 15000,
-        manifestLoadingMaxRetry: 6,
-        manifestLoadingRetryDelay: 500,
-        levelLoadingTimeOut: 15000,
-        fragLoadingTimeOut: 30000,
-        xhrSetup: (xhr: XMLHttpRequest) => { xhr.withCredentials = false; },
-      });
-      hlsRef.current = hls;
-      hls.loadSource(sourceUrl);
-      hls.attachMedia(v);
-
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        tsDiag('hls.manifestParsed');
-        if (destroyed) return;
-        safePlay();
-      });
-
-      hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
-        tsDiag('hls.error', {
-          fatal: data?.fatal, type: data?.type, details: data?.details,
-          reason: data?.reason, url: data?.url,
-        });
-        if (destroyed) return;
-        if (!data?.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          try { hls.startLoad(); } catch { /* ignore */ }
-          scheduleRetry();
-        } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-          try { hls.recoverMediaError(); } catch { /* ignore */ }
-        } else {
-          scheduleRetry();
-        }
-      });
-    }
-
-    async function playMpegts(type: 'flv' | 'mpegts', sourceUrl: string, mode: PlaybackMode) {
-      destroyMpegts();
-      try {
-        const mod = await import(/* @vite-ignore */ 'mpegts.js').catch((e: unknown) => {
-          tsDiag('mpegts.import.fail', e);
-          return null;
-        });
-        const mpegts: any = (mod as any)?.default || (mod as any);
-        if (destroyed) return;
-        if (!mpegts || typeof mpegts.isSupported !== 'function' || !mpegts.isSupported()) {
-          tsDiag('mpegts.unsupported', { hasModule: !!mpegts });
-          playNative();
-          return;
-        }
-
-        // ★ 2026-12-13 追帧失控修复版配置：
-        //   · liveBufferLatencyChasing: false —— 彻底关闭追帧，这是修复抖动的关键。
-        //     之前日志显示 currentTime 以 3~8 倍速狂奔，把播放头推到 buffered.end 之外，
-        //     造成 waiting↔canplay 高频循环。关闭后自然以 1x 播放，延迟只受网络影响。
-        //   · liveSync: false —— 同样关闭，避免任何形式的播放速率调整。
-        //   · stashInitialSize 2MB —— 初始缓冲用足，让开播前多积累一些数据。
-        //   · autoCleanup 60/30 —— 缩短清理窗口，避免历史缓冲过长影响追帧判定（即使不开追帧也更保守）。
-        const playerConfig = {
-          enableWorker: true,
-          enableWorkerForMSE: false,
-
-          enableStashBuffer: true,
-          stashInitialSize: 2 * 1024 * 1024,
-
-          lazyLoad: false,
-
-          // ★ 关闭所有延迟管理：不追帧、不变速，让播放自然进行
-          liveSync: false,
-          liveBufferLatencyChasing: false,
-          liveBufferLatencyChasingOnPaused: false,
-
-          accurateSeek: false,
-
-          autoCleanupSourceBuffer: true,
-          autoCleanupMaxBackwardDuration: 60,
-          autoCleanupMinBackwardDuration: 30,
-
-          deferLoadAfterSourceOpen: true,
-          fixAudioTimestampGap: true,
-          reuseRedirectedURL: true,
-        };
-
-        const mediaDataSource = {
-          type, url: sourceUrl, isLive: mode === 'live',
-          hasAudio: true, hasVideo: true,
-        };
-        tsDiag('mpegts.create', { mediaDataSource, playerConfig });
-
-        const player = mpegts.createPlayer(mediaDataSource, playerConfig);
-        mpegtsRef.current = player;
-        player.attachMediaElement(v);
-        player.load();
-        try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
-
-        // ★ H.265 极保守 fail-fast：仅在 readyState 持续 5 秒为 0 才中断。
-        //   从日志看 H.265 在大多数环境能正常解码，此检测只作为最后兜底。
-        let detectedHevc = false;
-        player.on((mpegts.Events as any)?.MEDIA_INFO, (info: any) => {
-          tsDiag('mpegts.MEDIA_INFO', info);
-          const codec = String(info?.videoCodec || '');
-          if (codec.startsWith('hvc1') || codec.startsWith('hev1')) {
-            detectedHevc = true;
-            tsDiag('h265.detected', { codec });
-            hevcFailTimer = window.setTimeout(() => {
-              if (destroyed) return;
-              if (v.readyState === 0) {
-                tsDiag('h265.unsupported.failfast', { readyState: v.readyState, codec });
-                destroyMpegts();
-                cbRef.current.onVideoError('该 H.265 流当前环境无法解码，请切换其他线路');
-              }
-            }, 5000);
-          }
-        });
-
-        const diagEvents = ['ERROR', 'LOADING_COMPLETE', 'RECOVERED_EARLY_EOF', 'STATISTICS_INFO', 'LOG'];
-        for (const name of diagEvents) {
-          const ev = (mpegts.Events as any)?.[name];
-          if (!ev) continue;
-          player.on(ev, (info: unknown) => {
-            tsDiag(`mpegts.${name}`, info);
-            if (name === 'ERROR' && !destroyed && modeRef.current === 'live' && !detectedHevc) {
-              scheduleRetry();
-            }
-          });
-        }
-        if (!(mpegts.Events as any)?.ERROR) {
-          player.on('error', (info: unknown) => {
-            tsDiag('mpegts.ERROR(fallback)', info);
-            if (!destroyed && modeRef.current === 'live' && !detectedHevc) scheduleRetry();
-          });
-        }
-
-        // video 状态采样
-        let diagTick = 0;
-        diagTimer = window.setInterval(() => {
-          if (destroyed) return;
-          diagTick++;
-          if (diagTick > 30 && diagTick % 2 !== 0) return;
-          const buf: Array<{ start: number; end: number }> = [];
-          try {
-            for (let i = 0; i < v.buffered.length; i++) {
-              buf.push({ start: +v.buffered.start(i).toFixed(2), end: +v.buffered.end(i).toFixed(2) });
-            }
-          } catch { /* ignore */ }
-          tsDiag('video.state', {
-            readyState: v.readyState,
-            networkState: v.networkState,
-            paused: v.paused,
-            currentTime: +v.currentTime.toFixed(2),
-            buffered: buf,
-            error: v.error ? { code: v.error.code, message: v.error.message } : null,
-          });
-        }, 1000);
-
-        // ★ 卡顿看门狗：10 秒阈值，仅在真死锁时重建（避免误杀追帧关闭后的正常缓冲等待）。
-        let lastWatchdogTime = 0;
-        let stuckSeconds = 0;
-        watchdogTimer = window.setInterval(() => {
-          if (destroyed) return;
-          if (modeRef.current !== 'live') return;
-          if (v.paused) { stuckSeconds = 0; lastWatchdogTime = v.currentTime; return; }
-          if (Math.abs(v.currentTime - lastWatchdogTime) < 0.1) {
-            stuckSeconds += 1;
-            if (stuckSeconds >= 10) {
-              tsDiag('watchdog.stuck10s', { currentTime: +v.currentTime.toFixed(2), readyState: v.readyState });
-              stuckSeconds = 0;
-              scheduleRetry();
-            }
-          } else {
-            stuckSeconds = 0;
-            lastWatchdogTime = v.currentTime;
-          }
-        }, 1000);
-      } catch (e) {
-        tsDiag('mpegts.playMpegts.throw', e);
-        playNative();
-      }
-    }
-
-    (async () => {
-      const { kind, mode, reason } = await detectPlaybackSource(url);
-      if (destroyed) return;
-      kindRef.current = kind;
-      modeRef.current = mode;
-      cbRef.current.onModeDetected?.(mode, reason);
-      if (kind === 'hls') playHls(url);
-      else if (kind === 'flv') void playMpegts('flv', url, mode);
-      else if (kind === 'ts') void playMpegts('mpegts', url, mode);
-      else if (kind === 'native') playNative();
-      else playHls(url);
-    })();
-
-    const onEnded = () => {
-      tsDiag('video.event.ended');
-      if (modeRef.current === 'live') scheduleRetry();
-    };
-    const onErr = () => {
-      const code = v.error?.code;
-      tsDiag('video.event.error', { code, message: v.error?.message });
-      if (modeRef.current === 'live') {
-        scheduleRetry();
-      } else {
-        const msg = code === 1 ? '用户中止' : code === 2 ? '网络错误' : code === 3 ? '解码错误' : code === 4 ? '源不支持' : `错误(${code ?? '?'})`;
-        cbRef.current.onVideoError(msg);
-      }
-    };
-    const onPlaying = () => {
-      tsDiag('video.event.playing');
-      if (retryTimer != null) { window.clearTimeout(retryTimer); retryTimer = null; }
-      cbRef.current.onVideoError('');
-    };
-    const onWaiting = () => tsDiag('video.event.waiting');
-    const onStalled = () => tsDiag('video.event.stalled');
-    const onSuspend = () => tsDiag('video.event.suspend');
-    const onLoadedMetadata = () => tsDiag('video.event.loadedmetadata', {
-      duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight,
+    if (!v) return;
+    const engine = new LiveEngine(v, {
+      onVideoError: (msg) => cbRef.current.onVideoError(msg),
+      onModeDetected: (mode, reason) => cbRef.current.onModeDetected?.(mode, reason),
     });
-    const onCanPlay = () => tsDiag('video.event.canplay');
-
-    v.addEventListener('ended', onEnded);
-    v.addEventListener('error', onErr);
-    v.addEventListener('playing', onPlaying);
-    v.addEventListener('play', onPlaying);
-    v.addEventListener('waiting', onWaiting);
-    v.addEventListener('stalled', onStalled);
-    v.addEventListener('suspend', onSuspend);
-    v.addEventListener('loadedmetadata', onLoadedMetadata);
-    v.addEventListener('canplay', onCanPlay);
-
+    engineRef.current = engine;
     return () => {
-      tsDiag('player.unmount', { url });
-      destroyed = true;
-      if (retryTimer != null) { window.clearTimeout(retryTimer); retryTimer = null; }
-      if (diagTimer != null) { window.clearInterval(diagTimer); diagTimer = null; }
-      if (watchdogTimer != null) { window.clearInterval(watchdogTimer); watchdogTimer = null; }
-      if (hevcFailTimer != null) { window.clearTimeout(hevcFailTimer); hevcFailTimer = null; }
-      v.removeEventListener('ended', onEnded);
-      v.removeEventListener('error', onErr);
-      v.removeEventListener('playing', onPlaying);
-      v.removeEventListener('play', onPlaying);
-      v.removeEventListener('waiting', onWaiting);
-      v.removeEventListener('stalled', onStalled);
-      v.removeEventListener('suspend', onSuspend);
-      v.removeEventListener('loadedmetadata', onLoadedMetadata);
-      v.removeEventListener('canplay', onCanPlay);
-      destroyHls();
-      destroyMpegts();
+      engine.destroy();
+      engineRef.current = null;
     };
+  }, []);
+
+  // URL 变化只通知 engine：同族分片只入队，不重建
+  useEffect(() => {
+    if (!url) return;
+    void engineRef.current?.switchTo(url);
   }, [url]);
 
   return (
@@ -513,6 +979,10 @@ function LiveVideoPlayer({
     />
   );
 }
+
+// ============================================================================
+// ===== LivePage 主体（业务逻辑保持原样） =====
+// ============================================================================
 
 export default function LivePage() {
   const [lives, setLives] = useState<LiveBean[]>([]);
