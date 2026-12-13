@@ -13,6 +13,12 @@
 //   · 重连不再重挂 <video> 元素 → 全屏状态保持；
 //   · 去掉重连次数上限；
 //   · 直播断线静默重连（无提示、无黑屏重建），让用户看不出断线。
+//
+// ★ 2026-12-13（用户要求）：TS 播放源流畅度优化。
+//   · mpegts.js 配置从"极低延迟"改为"适当缓冲 + 延迟追赶 + 自动清理"；
+//   · 开启 stash buffer（1MB 初始），吸收网络抖动；
+//   · liveBufferLatencyChasing 追赶直播源，避免延迟越积越大；
+//   · autoCleanupSourceBuffer 定期清理 MSE 缓冲，防止长时间播放卡顿。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -125,6 +131,8 @@ async function detectPlaybackSource(
  *   · HLS 优先复用实例重新加载清单，尽量保留最后一帧，不黑屏；
  *   · mpegts 只重建 player，不销毁 <video>；
  *   · 点播错误仍提示，直播错误静默处理（用户看不出断线）。
+ *
+ * ★ 2026-12-13（用户要求）：TS 播放源流畅度优化（见 playMpegts 配置）。
  */
 function LiveVideoPlayer({
   url,
@@ -263,10 +271,43 @@ function LiveVideoPlayer({
           playNative();
           return;
         }
+
+        // ★ 2026-12-13（用户要求）：TS/FLV 流畅度优化。
+        //   原配置 enableStashBuffer:false + stashInitialSize:128（字节）几乎无缓冲，
+        //   网络一抖动就卡。改为"适当缓冲 + 延迟追赶 + 自动清理"：
+        //     · stash buffer 吸收抖动；
+        //     · liveBufferLatencyChasing 在延迟过大时自动追赶直播源；
+        //     · autoCleanupSourceBuffer 定期清理 MSE 缓冲，防长时间播放卡顿。
         const player = mpegts.createPlayer(
           { type, url: sourceUrl, isLive: mode === 'live' },
-          { enableWorker: true, enableStashBuffer: false, stashInitialSize: 128, lazyLoad: false },
+          {
+            enableWorker: true,
+
+            // 核心改动：开启缓冲，用空间换流畅
+            enableStashBuffer: true,
+            stashInitialSize: 1024 * 1024,        // 1MB 初始缓冲（原 128 字节过小）
+
+            // 直播必须持续加载
+            lazyLoad: false,
+
+            // 延迟追赶：避免缓冲越积越多导致直播"越来越慢"
+            liveBufferLatencyChasing: true,
+            liveBufferLatencyChasingOnPaused: false,
+            liveSync: false,                      // 与 chasing 同时开启会冲突
+
+            // 直播禁用精确 seek，避免跳转异常
+            accurateSeek: false,
+
+            // 自动清理 MSE 缓冲，防止长时间播放内存膨胀引发卡顿
+            autoCleanupSourceBuffer: true,
+            autoCleanupMaxBackwardDuration: 60,   // 保留最多 60 秒历史
+            autoCleanupMinBackwardDuration: 30,   // 清理到只剩 30 秒
+
+            // 复用 301/302 重定向，对直播流有帮助
+            reuseRedirectedURL: true,
+          },
         );
+
         mpegtsRef.current = player;
         player.attachMediaElement(v);
         player.load();
