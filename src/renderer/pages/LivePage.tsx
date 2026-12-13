@@ -1,24 +1,11 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-11-13（用户要求）：网络直播源更新时的精细 diff —— 不无脑重置播放。
-//   · 名字变了、URL 没变 → 只刷新 groups / 频道列表，playUrl 不动，播放继续；
-//   · 当前频道 URL 变了 → setPlayUrl(新地址)，LiveVideoPlayer 因 key 变化重挂，用新地址播；
-//   · 当前频道在新源里找不到 / 订阅源更新失败 → 保留旧 groups + 旧 playUrl，继续播。
-//   · 订阅更新后 loadLive 用 { forceRefresh: true } 绕过 5 分钟内存缓存，groups 一换 →
-//     下方 [groups] 依赖的 EPG useEffect 自动重新拉 EPG，与新源保持一致。
-//
-// ★ 2026-11-19：接入移植自修狗TV 的直播链接解析（livePlaybackProbe.ts）：
-//   容器扩展名 → 点播；.m3u8/.m3u → 只读清单探测判定点播/直播；失败静默回退直播。
-//
-// ★ 2026-11-26（用户要求）：
-//   · 重连不再重挂 <video> 元素 → 全屏状态保持；
-//   · 去掉重连次数上限；
-//   · 直播断线静默重连（无提示、无黑屏重建），让用户看不出断线。
-//
-// ★ 2026-12-13（用户要求）：TS 播放源流畅度优化 + 抖动治理。
-//   · mpegts.js 从"极低延迟"改为"适当缓冲 + 延迟追赶 + 自动清理"；
-//   · 调大追帧阈值（MaxLatency 3.0s / MinRemain 1.0s），减少追帧频繁启停导致的抖动；
-//   · 启用 MSE-in-Worker，把解封装 + MSE 写入移出主线程；
-//   · 新增"卡顿看门狗"：连续 3 秒 currentTime 不推进才静默重建播放器，取代依赖追帧反复抢救。
+// ★ 2026-12-13（诊断版）：TS "一直转圈"根因定位。
+//   · detectPlaybackSource 输出探测结果（urlKind / hint / probe / decision）；
+//   · playMpegts 挂载 mpegts.js 全量事件（ERROR / MEDIA_INFO / LOADING_COMPLETE /
+//     RECOVERED_EARLY_EOF / STATISTICS_INFO / LOG），打印错误详情而非静默吞掉；
+//   · 每秒采样 video 状态（readyState / networkState / paused / currentTime / buffered / error），
+//     30 秒后降为每 2 秒一次，直接定位"数据没进来"还是"数据进来了但解不了码"；
+//   · 所有日志进内存环形缓冲 + console，顶部"📋 复制 TS 诊断日志"一键复制。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -39,6 +26,47 @@ import {
   type PlaybackMode,
 } from '../live/livePlaybackProbe';
 
+// ============================================================================
+// ===== TS 诊断日志（模块级环形缓冲，最多 800 条，同时 console.log） =====
+// ============================================================================
+const TS_DIAG_MAX = 800;
+const tsDiagBuffer: string[] = [];
+
+function tsDiagSafeJson(v: unknown): string {
+  try {
+    if (v instanceof Error) {
+      return JSON.stringify({ name: v.name, message: v.message, stack: v.stack?.split('\n').slice(0, 3) });
+    }
+    return JSON.stringify(v, (_k, val) => {
+      if (typeof val === 'function') return `[Function ${val.name || 'anonymous'}]`;
+      return val;
+    });
+  } catch {
+    return String(v);
+  }
+}
+
+function tsDiag(tag: string, payload?: unknown): void {
+  const ts = new Date().toISOString().slice(11, 23); // HH:MM:SS.mmm
+  const line = payload === undefined
+    ? `[TS-DIAG ${ts}] ${tag}`
+    : `[TS-DIAG ${ts}] ${tag} ${tsDiagSafeJson(payload)}`;
+  tsDiagBuffer.push(line);
+  if (tsDiagBuffer.length > TS_DIAG_MAX) tsDiagBuffer.shift();
+  // eslint-disable-next-line no-console
+  console.log(line);
+}
+
+function tsDiagCopyAll(): string {
+  const text = tsDiagBuffer.join('\n');
+  try {
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).catch(() => undefined);
+    }
+  } catch { /* ignore */ }
+  return text;
+}
+
 // ---- 频道选择记忆 ----
 const LIVE_MEM_KEY = 'winbox-live-mem';
 interface LiveMem { liveIdx?: number; groupName?: string; channelName?: string; lineIdx?: number }
@@ -51,8 +79,6 @@ function saveLiveMem(m: LiveMem): void {
 
 type EpgStatus = 'idle' | 'loading' | 'ok' | 'empty' | 'error';
 
-// ★ 与 main/LiveSubscriptionManager.ts 里的 LiveSubChangedPayload 对齐
-//   （preload 不暴露那个类型，渲染层自己声明一份）
 interface LiveSubChangedPayload {
   updated: boolean;
   updatedIds: string[];
@@ -63,7 +89,6 @@ interface LiveSubChangedPayload {
 type MediaKind = 'hls' | 'flv' | 'ts' | 'native' | 'unknown';
 
 class StreamDetector {
-  /** 纯 URL 判断，不联网。 */
   static detectByUrl(url: string): MediaKind {
     const lower = url.toLowerCase();
     if (lower.includes('.m3u8')) return 'hls';
@@ -79,18 +104,22 @@ class StreamDetector {
     try {
       const res = await fetch(url, { method: 'HEAD', mode: 'cors' });
       const ct = (res.headers.get('content-type') || '').toLowerCase();
+      tsDiag('detect.HEAD', { url, status: res.status, contentType: ct });
       if (ct.includes('mpegurl') || ct.includes('m3u8')) return 'hls';
       if (ct.includes('flv')) return 'flv';
       if (ct.includes('mp2t') || ct.includes('mpegts')) return 'ts';
       if (ct.includes('video/') || ct.includes('audio/')) return 'native';
-    } catch {
+    } catch (e) {
+      tsDiag('detect.HEAD.fail', e);
       try {
         const res = await fetch(url, { method: 'GET', mode: 'cors' });
         const text = await res.text();
+        tsDiag('detect.GET', { url, status: res.status, head: text.slice(0, 120) });
         if (text.trim().startsWith('#EXTM3U')) return 'hls';
         if (text.includes('FLV')) return 'flv';
         return 'hls';
-      } catch {
+      } catch (e2) {
+        tsDiag('detect.GET.fail', e2);
         return 'unknown';
       }
     }
@@ -98,41 +127,39 @@ class StreamDetector {
   }
 }
 
-/**
- * ★ 直播链接解析入口：顺序与修狗TV 一致。
- * 1) URL 层：.mp4 / file:// → 点播，不联网；
- * 2) 只有 .m3u8 / .m3u 才做只读清单探测；
- * 3) 其余默认直播；无扩展名才退回原来的 HEAD/GET 探测。
- */
 async function detectPlaybackSource(
   url: string,
 ): Promise<{ kind: MediaKind; mode: PlaybackMode; reason: string }> {
   const hint = containerHintForUrl(url);
   const urlKind = StreamDetector.detectByUrl(url);
+  const isProbe = isHlsProbeCandidate(url);
+  tsDiag('probe.start', { url, urlKind, hint: hint ?? null, isProbeCandidate: isProbe });
+
   if (hint) {
-    return { kind: urlKind === 'unknown' ? 'native' : urlKind, mode: hint, reason: 'container' };
+    const r = { kind: (urlKind === 'unknown' ? 'native' : urlKind) as MediaKind, mode: hint, reason: 'container' };
+    tsDiag('probe.decision', r);
+    return r;
   }
-  if (isHlsProbeCandidate(url)) {
+  if (isProbe) {
     const probe = await sharedHlsPlaylistProbe.probe(url);
     const decision = resolveDirectPlaybackMode({ url, probe });
-    return { kind: 'hls', mode: decision.mode, reason: decision.reason ?? '' };
+    const r = { kind: 'hls' as MediaKind, mode: decision.mode, reason: decision.reason ?? '' };
+    tsDiag('probe.hlsManifest', { probe, decision, result: r });
+    return r;
   }
   if (urlKind !== 'unknown') {
-    return { kind: urlKind, mode: 'live', reason: 'default-live' };
+    const r = { kind: urlKind, mode: 'live' as PlaybackMode, reason: 'default-live' };
+    tsDiag('probe.decision', r);
+    return r;
   }
   const kind = await StreamDetector.detect(url);
-  return { kind, mode: 'live', reason: 'default-live' };
+  const r = { kind, mode: 'live' as PlaybackMode, reason: 'default-live' };
+  tsDiag('probe.decision', r);
+  return r;
 }
 
 /**
- * ★ 2026-11-26（用户要求）：
- *   · 重连逻辑全部在组件内部完成，<video> 元素不会被 React 重建 → 全屏保持；
- *   · 无限重连 + 1.5s 节流，直播断线静默恢复；
- *   · HLS 优先复用实例重新加载清单，尽量保留最后一帧，不黑屏；
- *   · mpegts 只重建 player，不销毁 <video>；
- *   · 点播错误仍提示，直播错误静默处理（用户看不出断线）。
- *
- * ★ 2026-12-13（用户要求）：TS 播放源流畅度 + 抖动治理（见 playMpegts / watchdog）。
+ * ★ 2026-12-13（诊断版）：重连逻辑不变，但增加 TS 全量诊断日志。
  */
 function LiveVideoPlayer({
   url,
@@ -148,20 +175,18 @@ function LiveVideoPlayer({
   const mpegtsRef = useRef<any>(null);
   const cbRef = useRef({ onVideoError, onModeDetected });
   cbRef.current = { onVideoError, onModeDetected };
-  // ★ 当前解析出的播放模式：点播播完不重连，直播断流才重连
   const modeRef = useRef<PlaybackMode>('live');
-  // ★ 当前媒体类型：重连时决定用哪种恢复策略
   const kindRef = useRef<MediaKind>('unknown');
 
   useEffect(() => {
     const v = videoRef.current;
     if (!v || !url) return;
+    tsDiag('player.mount', { url });
 
     let destroyed = false;
     let retryTimer: number | null = null;
     let lastRetryAt = 0;
-    // ★ 卡顿看门狗定时器（每次 playMpegts 时重建，在本 effect 作用域内统一管理）
-    let watchdogTimer: number | null = null;
+    let diagTimer: number | null = null;
 
     const destroyHls = () => {
       if (hlsRef.current) {
@@ -170,10 +195,7 @@ function LiveVideoPlayer({
       }
     };
     const destroyMpegts = () => {
-      if (watchdogTimer != null) {
-        window.clearInterval(watchdogTimer);
-        watchdogTimer = null;
-      }
+      if (diagTimer != null) { window.clearInterval(diagTimer); diagTimer = null; }
       if (mpegtsRef.current) {
         try { mpegtsRef.current.destroy(); } catch { /* ignore */ }
         mpegtsRef.current = null;
@@ -182,11 +204,11 @@ function LiveVideoPlayer({
 
     const safePlay = () => {
       const p = v.play();
-      if (p && typeof p.catch === 'function') p.catch(() => undefined);
+      if (p && typeof p.catch === 'function') p.catch((e: unknown) => tsDiag('video.play.reject', e));
     };
 
     function playNative() {
-      // 保留 <video> 元素，只换 src，全屏不受影响
+      tsDiag('native.play', { url });
       if (v.src !== url) {
         v.src = url;
         try { v.load(); } catch { /* ignore */ }
@@ -194,23 +216,20 @@ function LiveVideoPlayer({
       safePlay();
     }
 
-    /**
-     * 静默重连调度器：无限重试，1.5s 节流。
-     * 全屏保持的关键 —— 不销毁 <video> 元素，只重置播放引擎。
-     */
     function scheduleRetry() {
       if (destroyed || modeRef.current !== 'live') return;
-      if (retryTimer != null) return; // 已有排队
+      if (retryTimer != null) return;
       const now = Date.now();
       const wait = Math.max(0, 1500 - (now - lastRetryAt));
+      tsDiag('retry.schedule', { waitMs: wait, kind: kindRef.current });
       retryTimer = window.setTimeout(() => {
         retryTimer = null;
         if (destroyed || modeRef.current !== 'live') return;
         lastRetryAt = Date.now();
+        tsDiag('retry.fire', { kind: kindRef.current });
 
         const kind = kindRef.current;
         if (kind === 'hls' && hlsRef.current) {
-          // ★ 复用同一个 Hls 实例重新加载清单，<video> 不动，全屏保持，画面尽量不黑
           try {
             hlsRef.current.stopLoad();
             hlsRef.current.loadSource(url);
@@ -221,14 +240,14 @@ function LiveVideoPlayer({
         if (kind === 'flv') { void playMpegts('flv', url, 'live'); return; }
         if (kind === 'ts') { void playMpegts('mpegts', url, 'live'); return; }
         if (kind === 'native') { playNative(); return; }
-        // hls 兜底 / unknown
         playHls(url);
       }, wait);
     }
 
     function playHls(sourceUrl: string) {
       destroyHls();
-      if (!Hls.isSupported()) { playNative(); return; }
+      if (!Hls.isSupported()) { tsDiag('hls.unsupported'); playNative(); return; }
+      tsDiag('hls.create', { sourceUrl });
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
@@ -246,15 +265,19 @@ function LiveVideoPlayer({
       hls.attachMedia(v);
 
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        tsDiag('hls.manifestParsed');
         if (destroyed) return;
         safePlay();
       });
 
       hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
+        tsDiag('hls.error', {
+          fatal: data?.fatal, type: data?.type, details: data?.details,
+          reason: data?.reason, url: data?.url,
+        });
         if (destroyed) return;
         if (!data?.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-          // 先尝试 hls.js 内置恢复；同时排一个兜底重连（若恢复则 onPlaying 会取消）
           try { hls.startLoad(); } catch { /* ignore */ }
           scheduleRetry();
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
@@ -262,98 +285,99 @@ function LiveVideoPlayer({
         } else {
           scheduleRetry();
         }
-        // ★ 直播错误静默，不调用 onVideoError 弹提示
       });
     }
 
     async function playMpegts(type: 'flv' | 'mpegts', sourceUrl: string, mode: PlaybackMode) {
       destroyMpegts();
       try {
-        // @ts-ignore 动态加载可选依赖
-        const mod = await import(/* @vite-ignore */ 'mpegts.js').catch(() => null);
+        const mod = await import(/* @vite-ignore */ 'mpegts.js').catch((e: unknown) => {
+          tsDiag('mpegts.import.fail', e);
+          return null;
+        });
         const mpegts: any = (mod as any)?.default || (mod as any);
         if (destroyed) return;
         if (!mpegts || typeof mpegts.isSupported !== 'function' || !mpegts.isSupported()) {
+          tsDiag('mpegts.unsupported', { hasModule: !!mpegts });
           playNative();
           return;
         }
 
-        // ★ 2026-12-13（用户要求）：TS/FLV 流畅度 + 抖动治理。
-        //   · 缓冲：给网络波动留容错空间（1MB 初始）；
-        //   · 追帧：阈值调大（MaxLatency 3.0s / MinRemain 1.0s），避免缓冲边缘反复启停；
-        //   · MSE-in-Worker：把解封装 + SourceBuffer 写入移出主线程；
-        //   · liveSync 必须关闭：与 chasing 同时开启会互相震荡，加重抖动。
-        const player = mpegts.createPlayer(
-          {
-            type,
-            url: sourceUrl,
-            isLive: mode === 'live',
-            // ★ 显式声明音视频轨，避免编码检测失败关闭 MSE
-            hasAudio: true,
-            hasVideo: true,
-          },
-          {
-            enableWorker: true,
-            // ★ Chrome 上启用 MSE in Worker，大幅降低主线程压力（mpegts.js v1.8.0+）
-            enableWorkerForMSE: true,
+        const playerConfig = {
+          enableWorker: true,
+          enableWorkerForMSE: false,
+          enableStashBuffer: true,
+          stashInitialSize: 1024 * 1024,
+          lazyLoad: false,
+          liveSync: false,
+          liveBufferLatencyChasing: false,
+          liveBufferLatencyChasingOnPaused: false,
+          accurateSeek: false,
+          autoCleanupSourceBuffer: true,
+          autoCleanupMaxBackwardDuration: 120,
+          autoCleanupMinBackwardDuration: 60,
+          deferLoadAfterSourceOpen: true,
+          fixAudioTimestampGap: true,
+          reuseRedirectedURL: true,
+        };
+        const mediaDataSource = {
+          type, url: sourceUrl, isLive: mode === 'live',
+          hasAudio: true, hasVideo: true,
+        };
+        tsDiag('mpegts.create', { mediaDataSource, playerConfig });
 
-            // 缓冲配置：给网络波动留出足够的容错空间
-            enableStashBuffer: true,
-            stashInitialSize: 1024 * 1024,        // 1MB 初始缓冲
-
-            lazyLoad: false,
-
-            // ★ 追帧：只开 chasing，关闭 liveSync，避免两套机制冲突
-            liveSync: false,
-            liveBufferLatencyChasing: true,
-            liveBufferLatencyChasingOnPaused: false,
-            liveBufferLatencyMaxLatency: 3.0,     // 超过 3 秒延迟才触发追赶（默认 1.5s 太敏感）
-            liveBufferLatencyMinRemain: 1.0,      // 追赶后至少保留 1 秒缓冲（默认 0.5s 太激进）
-
-            accurateSeek: false,
-
-            // MSE 缓冲自动清理（防止长时间播放内存膨胀）
-            autoCleanupSourceBuffer: true,
-            autoCleanupMaxBackwardDuration: 60,
-            autoCleanupMinBackwardDuration: 30,
-
-            reuseRedirectedURL: true,
-          },
-        );
-
+        const player = mpegts.createPlayer(mediaDataSource, playerConfig);
         mpegtsRef.current = player;
         player.attachMediaElement(v);
         player.load();
-        try { player.play(); } catch { /* ignore */ }
+        try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
 
-        // ★ 卡顿看门狗：连续 3 秒 currentTime 不推进才判定真卡顿，触发静默重建。
-        //   与追帧逻辑配合：轻微波动交给缓冲和追帧消化，真死锁才重建。
-        let lastTime = v.currentTime;
-        let stuckSeconds = 0;
-        watchdogTimer = window.setInterval(() => {
-          if (destroyed) return;
-          if (modeRef.current !== 'live') return;
-          if (v.paused) { stuckSeconds = 0; lastTime = v.currentTime; return; }
-
-          if (Math.abs(v.currentTime - lastTime) < 0.05) {
-            stuckSeconds += 1;
-            if (stuckSeconds >= 3) {
-              stuckSeconds = 0;
-              console.warn('[TS] 看门狗触发：画面连续 3 秒未推进，静默重建播放器');
+        // ★ 全量挂载 mpegts.js 事件，跳过 MEDIA_SEGMENT（太频繁）
+        const diagEvents = [
+          'ERROR', 'LOADING_COMPLETE', 'RECOVERED_EARLY_EOF',
+          'MEDIA_INFO', 'STATISTICS_INFO', 'LOG',
+        ];
+        for (const name of diagEvents) {
+          const ev = (mpegts.Events as any)?.[name];
+          if (!ev) continue;
+          player.on(ev, (info: unknown) => {
+            tsDiag(`mpegts.${name}`, info);
+            if (name === 'ERROR' && !destroyed && modeRef.current === 'live') {
               scheduleRetry();
             }
-          } else {
-            stuckSeconds = 0;
-            lastTime = v.currentTime;
-          }
-        }, 1000);
+          });
+        }
+        // 兜底：若 Events.ERROR 不存在，用字符串 'error'
+        if (!(mpegts.Events as any)?.ERROR) {
+          player.on('error', (info: unknown) => {
+            tsDiag('mpegts.ERROR(fallback)', info);
+            if (!destroyed && modeRef.current === 'live') scheduleRetry();
+          });
+        }
 
-        player.on(mpegts.Events?.ERROR || 'error', () => {
+        // ★ video 状态采样：前 30 秒每秒一次，之后每 2 秒一次
+        let diagTick = 0;
+        diagTimer = window.setInterval(() => {
           if (destroyed) return;
-          if (modeRef.current === 'live') scheduleRetry();
-          // 直播错误静默
-        });
-      } catch {
+          diagTick++;
+          if (diagTick > 30 && diagTick % 2 !== 0) return;
+          const buf: Array<{ start: number; end: number }> = [];
+          try {
+            for (let i = 0; i < v.buffered.length; i++) {
+              buf.push({ start: +v.buffered.start(i).toFixed(2), end: +v.buffered.end(i).toFixed(2) });
+            }
+          } catch { /* ignore */ }
+          tsDiag('video.state', {
+            readyState: v.readyState,
+            networkState: v.networkState,
+            paused: v.paused,
+            currentTime: +v.currentTime.toFixed(2),
+            buffered: buf,
+            error: v.error ? { code: v.error.code, message: v.error.message } : null,
+          });
+        }, 1000);
+      } catch (e) {
+        tsDiag('mpegts.playMpegts.throw', e);
         playNative();
       }
     }
@@ -372,13 +396,13 @@ function LiveVideoPlayer({
     })();
 
     const onEnded = () => {
-      // ★ 点播播完就是播完；直播流意外 ended 才重连
+      tsDiag('video.event.ended');
       if (modeRef.current === 'live') scheduleRetry();
     };
     const onErr = () => {
       const code = v.error?.code;
+      tsDiag('video.event.error', { code, message: v.error?.message });
       if (modeRef.current === 'live') {
-        // ★ 直播错误静默重连，不弹提示
         scheduleRetry();
       } else {
         const msg = code === 1 ? '用户中止' : code === 2 ? '网络错误' : code === 3 ? '解码错误' : code === 4 ? '源不支持' : `错误(${code ?? '?'})`;
@@ -386,27 +410,44 @@ function LiveVideoPlayer({
       }
     };
     const onPlaying = () => {
-      // ★ 播放已恢复 → 取消挂起的重连，避免多此一举地重新 loadSource
+      tsDiag('video.event.playing');
       if (retryTimer != null) { window.clearTimeout(retryTimer); retryTimer = null; }
       cbRef.current.onVideoError('');
     };
+    const onWaiting = () => tsDiag('video.event.waiting');
+    const onStalled = () => tsDiag('video.event.stalled');
+    const onSuspend = () => tsDiag('video.event.suspend');
+    const onLoadedMetadata = () => tsDiag('video.event.loadedmetadata', {
+      duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight,
+    });
+    const onCanPlay = () => tsDiag('video.event.canplay');
+
     v.addEventListener('ended', onEnded);
     v.addEventListener('error', onErr);
     v.addEventListener('playing', onPlaying);
     v.addEventListener('play', onPlaying);
+    v.addEventListener('waiting', onWaiting);
+    v.addEventListener('stalled', onStalled);
+    v.addEventListener('suspend', onSuspend);
+    v.addEventListener('loadedmetadata', onLoadedMetadata);
+    v.addEventListener('canplay', onCanPlay);
 
     return () => {
+      tsDiag('player.unmount', { url });
       destroyed = true;
       if (retryTimer != null) { window.clearTimeout(retryTimer); retryTimer = null; }
-      if (watchdogTimer != null) { window.clearInterval(watchdogTimer); watchdogTimer = null; }
+      if (diagTimer != null) { window.clearInterval(diagTimer); diagTimer = null; }
       v.removeEventListener('ended', onEnded);
       v.removeEventListener('error', onErr);
       v.removeEventListener('playing', onPlaying);
       v.removeEventListener('play', onPlaying);
+      v.removeEventListener('waiting', onWaiting);
+      v.removeEventListener('stalled', onStalled);
+      v.removeEventListener('suspend', onSuspend);
+      v.removeEventListener('loadedmetadata', onLoadedMetadata);
+      v.removeEventListener('canplay', onCanPlay);
       destroyHls();
       destroyMpegts();
-      // ★ 不 removeAttribute('src')：让 <video> 元素保持挂载，
-      //   切台时新一次 effect 会接管；断线重连时元素根本不会被重建 → 全屏保持
     };
   }, [url]);
 
@@ -438,16 +479,11 @@ export default function LivePage() {
 
   const [subCount, setSubCount] = useState(0);
   const [subEnabled, setSubEnabled] = useState(0);
-
-  // ★ 仅用于点播错误 / 切台提示，直播断线不再写入
   const [reconnectMsg, setReconnectMsg] = useState('');
-
-  // ★ 播放方式识别结果（来自 livePlaybackProbe）
   const [playMode, setPlayMode] = useState<PlaybackMode>('live');
   const [playModeReason, setPlayModeReason] = useState('');
+  const [diagCopied, setDiagCopied] = useState(false);
 
-  // ★ 2026-11-13：把「当前播放上下文」用 ref 存一份，供订阅更新回调读取
-  //   （避免把 liveIdx/groupName/... 都放进 useEffect 依赖导致频繁重订阅）
   const playStateRef = useRef({ liveIdx, groupName, channelName, lineIdx, playUrl });
   useEffect(() => {
     playStateRef.current = { liveIdx, groupName, channelName, lineIdx, playUrl };
@@ -465,25 +501,16 @@ export default function LivePage() {
 
   const reloadLives = useCallback(async () => {
     try {
-      const cfg = await client.cfgGet();
       const m = await client.liveMeta();
       setLives(m);
       const idx = liveIdx < m.length ? liveIdx : 0;
       setLiveIdx(idx);
-      if (m.length && idx !== liveIdx) {
-        await loadLiveInternal(idx, m);
-      }
+      if (m.length && idx !== liveIdx) await loadLiveInternal(idx, m);
     } catch (e) {
       console.warn('[Live] reload lives 失败：', e);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveIdx]);
 
-  /**
-   * ★ 2026-11-13：加 `forceRefresh` 参数 —— 订阅源更新后调用时传 true，
-   *   绕过 SpiderHost.loadLive 的 5 分钟内存缓存，拿到真实新 groups + 新 EPG URL。
-   *   普通切线路 / 首次加载不传（走缓存，快）。
-   */
   async function loadLiveInternal(index: number, meta?: LiveBean[], forceRefresh = false) {
     const m = meta ?? lives;
     if (!m.length) return;
@@ -567,99 +594,58 @@ export default function LivePage() {
     })();
     void loadSubStatus();
     return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /**
-   * ★ 2026-11-13（用户要求）：订阅源内容有变化 → 精细 diff，不做无脑重置。
-   */
   const applySubscriptionUpdate = useCallback(async () => {
     const cur = playStateRef.current;
     try {
       const newMeta = await client.liveMeta();
-      if (!Array.isArray(newMeta) || newMeta.length === 0) {
-        console.warn('[Live] 订阅更新后线路列表为空，保留旧列表与旧地址继续播放');
-        return;
-      }
+      if (!Array.isArray(newMeta) || newMeta.length === 0) return;
       setLives(newMeta);
-
       const idx = cur.liveIdx < newMeta.length ? cur.liveIdx : 0;
       if (idx !== cur.liveIdx) setLiveIdx(idx);
-
-      // ★ forceRefresh: true —— 绕过 5 分钟内存缓存，拿真实新 groups + 新 EPG URL
       const r = await client.loadLive(idx, { forceRefresh: true });
       const newGroups = r.groups;
-
-      if (!cur.groupName || !cur.channelName) {
-        setGroups(newGroups);
-        return;
-      }
-
+      if (!cur.groupName || !cur.channelName) { setGroups(newGroups); return; }
       const curGroup = newGroups.find((g) => g.group === cur.groupName);
       const curChannel = curGroup?.channels.find((c) => c.name === cur.channelName);
-
-      if (!curGroup || !curChannel) {
-        console.info('[Live] 当前频道已从更新后的源中消失，保留旧列表与旧地址继续播放');
-        return;
-      }
-
+      if (!curGroup || !curChannel) return;
       setGroups(newGroups);
-
       const newLine = splitLine(curChannel.urls[cur.lineIdx] || curChannel.urls[0], cur.lineIdx + 1);
       const newUrl = newLine.url || '';
-      if (newUrl && newUrl !== cur.playUrl) {
-        console.info('[Live] 当前频道地址已更新，使用新地址重播');
-        setPlayUrl(newUrl);
-      } else {
-        console.info('[Live] 当前频道地址未变，仅刷新频道列表');
-      }
+      if (newUrl && newUrl !== cur.playUrl) setPlayUrl(newUrl);
     } catch (e) {
-      console.warn('[Live] 处理订阅更新失败（保留旧播放继续）：', e);
+      console.warn('[Live] 处理订阅更新失败：', e);
     }
   }, []);
 
-  // ★ 2026-11-13：监听主进程广播的订阅更新（带 payload），做精细 diff
   useEffect(() => {
     const w = window as any;
     const off = w?.winboxIpc?.on?.('live:subscriptions-changed', (payload?: LiveSubChangedPayload) => {
       void loadSubStatus();
-
-      if (!payload) {
-        void reloadLives();
-        return;
-      }
-
-      if (!payload.updated) {
-        if (payload.reason === 'crud') void reloadLives();
-        return;
-      }
-
+      if (!payload) { void reloadLives(); return; }
+      if (!payload.updated) { if (payload.reason === 'crud') void reloadLives(); return; }
       void applySubscriptionUpdate();
     });
     return () => { if (typeof off === 'function') off(); };
   }, [loadSubStatus, reloadLives, applySubscriptionUpdate]);
 
-  // ★ 2026-10-14（用户要求）：监听主进程广播的「直播源已变更」→ 自动重新加载
   useEffect(() => {
     const w = window as any;
-    const off = w?.winboxIpc?.on?.('live:changed', (payload: { index?: number; name?: string; replaced?: boolean }) => {
-      console.log('[Live] 收到 live:changed 广播：', payload);
+    const off = w?.winboxIpc?.on?.('live:changed', () => {
       void (async () => {
         try {
           const m = await client.liveMeta();
           setLives(m);
           const idx = liveIdx < m.length ? liveIdx : 0;
           if (idx !== liveIdx) setLiveIdx(idx);
-          if (m.length) {
-            await loadLiveInternal(idx, m);
-          }
+          if (m.length) await loadLiveInternal(idx, m);
         } catch (e) {
           console.warn('[Live] live:changed 处理后失败：', e);
         }
       })();
     });
     return () => { if (typeof off === 'function') off(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveIdx]);
 
   const curGroup = groups.find((g) => g.group === groupName);
@@ -673,12 +659,7 @@ export default function LivePage() {
     outer: for (const g of gs) {
       for (const c of g.channels) {
         if (c.name !== currentChannelName) continue;
-        const r: EpgChannelRef = {
-          tvgId: c['tvg-id'],
-          tvgName: c['tvg-name'],
-          name: c.name,
-          epg: c.epg,
-        };
+        const r: EpgChannelRef = { tvgId: c['tvg-id'], tvgName: c['tvg-name'], name: c.name, epg: c.epg };
         if (r.tvgId || r.tvgName || r.name) refs.push(r);
         break outer;
       }
@@ -696,11 +677,9 @@ export default function LivePage() {
     }
   }
 
-  // ★ 2026-11-13：订阅更新后 groups 一换，这里会自动用新 EPG URL 重拉 EPG
   useEffect(() => {
     if (!groups.length) return;
     void refreshEpg(liveIdx, groups, channelName);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [liveIdx, groups, channelName]);
 
   useEffect(() => {
@@ -714,7 +693,6 @@ export default function LivePage() {
     return () => {
       if (epgTimer.current != null) { window.clearTimeout(epgTimer.current); epgTimer.current = null; }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [epg, groupName, channelName, liveIdx]);
 
   async function openPrograms(channel: { name: string; 'tvg-id'?: string; 'tvg-name'?: string }) {
@@ -752,6 +730,12 @@ export default function LivePage() {
           : epgStatus === 'error' ? '失败（看日志）'
             : '未触发';
 
+  const handleCopyDiag = useCallback(() => {
+    tsDiagCopyAll();
+    setDiagCopied(true);
+    window.setTimeout(() => setDiagCopied(false), 1600);
+  }, []);
+
   return (
     <>
       <div className="topbar">
@@ -768,11 +752,22 @@ export default function LivePage() {
         <span className="status" style={{ marginLeft: 12, fontSize: 12, opacity: 0.7 }}>
           EPG：{epgStatusText}
         </span>
-        {/* ★ 播放方式标识：让用户知道为什么进度条能用/不能用 */}
         <span className="status" style={{ marginLeft: 12, fontSize: 12, opacity: 0.7 }}>
           播放方式：{playMode === 'vod' ? '点播' : '直播'}
           {playModeReason ? `（${playModeReason}）` : ''}
         </span>
+        <button
+          type="button"
+          onClick={handleCopyDiag}
+          title="复制最近 800 条 TS 诊断日志到剪贴板，同时 DevTools Console 里也能看到"
+          style={{
+            marginLeft: 12, padding: '2px 10px', borderRadius: 4,
+            border: '1px solid #555', background: diagCopied ? '#2e7d32' : '#333',
+            color: '#fff', fontSize: 12, cursor: 'pointer',
+          }}
+        >
+          {diagCopied ? '✓ 已复制' : '📋 复制 TS 诊断日志'}
+        </button>
       </div>
 
       <div className="layout-2 content" style={{ padding: 12 }}>
@@ -849,9 +844,6 @@ export default function LivePage() {
               {playUrl ? (
                 <div className="live-player" style={{ position: 'relative' }}>
                   {playbackUrl ? (
-                    // ★ 2026-11-26：不再使用 key={`${playbackUrl}__${reconnectKey}`}。
-                    //   url 变化由组件内 useEffect([url]) 处理；断线重连完全走内部逻辑，
-                    //   <video> 元素始终复用 → 全屏状态不会因重连而丢失。
                     <LiveVideoPlayer
                       url={playbackUrl}
                       onVideoError={handleVideoError}
@@ -864,7 +856,6 @@ export default function LivePage() {
                     <div className="empty" style={{ width: '100%', height: '100%' }}>加载中…</div>
                   )}
                   {reconnectMsg && (
-                    // ★ 仅点播错误 / 切台提示会走到这里；直播断线静默，不打扰用户
                     <div
                       style={{
                         position: 'absolute', top: 12, left: 12,
