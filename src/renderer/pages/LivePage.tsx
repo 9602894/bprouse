@@ -1,11 +1,12 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-14（流畅度优化版）：
-//   · 保留已验证可播放的架构：LiveEngine 稳定 video，URL 变化只切播放器，不重建 video 元素。
-//   · 保留 2026-12-13 追帧失控修复：liveBufferLatencyChasing / liveSync 继续关闭。
-//   · 新增：首帧超时 6s（针对 85.ts 这种服务端 TTFB 7s 的分片）、watchdog 10s→6s、
-//           同族分片复用探测结果、H.265 fail-fast 只提示不中断、
-//           autoCleanup 60/30→30/10、stashInitialSize 2MB→1MB、
-//           极保守 playbackRate 缓冲追赶（只在缓冲 >8s 时 1.05x，<3s 恢复 1x）。
+// ★ 2026-12-14（坏分片识别版）：
+//   · 回退 watchdog 6s → 10s：上一版 6s 误杀 H.265 慢启动分片（86.ts 需要 9.5s 出画面）。
+//   · 移除独立 firstFrame.timeout：不再 6s 直接 retry，避免浪费已传输的数据。
+//   · 新增坏分片检测：10s 不动时，decodedFrames>0 说明数据到了但播放头不动（时间戳/关键帧问题），
+//     判定为坏分片，停止重试，回调上层等待下一个分片，不再 6 秒一次死循环。
+//   · scheduleRetry 固定 2s 间隔，避免 lastRetryAt=0 首次立即重试。
+//   · 保留追帧失控修复（liveSync/liveBufferLatencyChasing 关闭）、探测复用、H.265 只提示、
+//     极保守 catchup、URL 脱敏。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -81,7 +82,6 @@ function redactUrl(url: string): string {
   }
 }
 
-/** 分片族 key：.../85.ts、.../86.ts 归为同一族，同族切换只换播放器不重探测 */
 function tsFamilyKey(url: string): string | null {
   try {
     const u = new URL(url);
@@ -190,19 +190,24 @@ async function detectPlaybackSource(url: string): Promise<DetectedSource> {
 }
 
 // ============================================================================
-// ===== LiveEngine：稳定 video，URL 变化只切播放器 =====
+// ===== LiveEngine =====
 // ============================================================================
 
 interface EngineCallbacks {
   onVideoError: (msg: string) => void;
   onModeDetected?: (mode: PlaybackMode, reason: string) => void;
+  /** 坏分片回调：数据到了但播放头不动，重试无意义，通知上层等待下一个分片 */
+  onBadSegment?: (info: { readyState: number; decodedFrames: number; speed: number }) => void;
 }
 
-const FIRST_FRAME_TIMEOUT_MS = 6000;
-const WATCHDOG_STUCK_SECONDS = 6;
-const CATCHUP_HIGH_WATER = 8;   // 缓冲 >8s 时轻推速度
-const CATCHUP_LOW_WATER = 3;    // 缓冲 <3s 时恢复正常
-const CATCHUP_RATE = 1.05;      // 极保守，不是追帧，只是消耗过多缓冲
+// ★ watchdog 回 10s：上一版 6s 误杀了 86.ts 这种 H.265 慢启动分片（需要 9.5s 才出首帧）
+const WATCHDOG_STUCK_SECONDS = 10;
+// ★ 移除独立 firstFrame.timeout，首帧慢不主动 retry，交给 watchdog 统一判定
+const CATCHUP_HIGH_WATER = 8;
+const CATCHUP_LOW_WATER = 3;
+const CATCHUP_RATE = 1.05;
+// ★ 重试固定间隔 2s，避免 lastRetryAt=0 导致首次 0ms 立即重试
+const RETRY_INTERVAL_MS = 2000;
 
 class LiveEngine {
   private video: HTMLVideoElement;
@@ -217,7 +222,6 @@ class LiveEngine {
   private diagTimer: number | null = null;
   private watchdogTimer: number | null = null;
   private hevcFailTimer: number | null = null;
-  private firstFrameTimer: number | null = null;
 
   private currentUrl = '';
   private currentFamily = '';
@@ -225,13 +229,17 @@ class LiveEngine {
   private currentMode: PlaybackMode = 'live';
   private detectedHevc = false;
 
-  // 同族分片复用探测结果
   private detectedByFamily = new Map<string, DetectedSource>();
 
   private lastWatchdogTime = 0;
   private stuckSeconds = 0;
   private diagTick = 0;
   private firstMetaSeen = false;
+
+  // ★ 坏分片检测所需的最新统计
+  private lastDecodedFrames = 0;
+  private lastSpeed = 0;
+  private badSegmentMarked = false;
 
   private boundVideoListeners: Array<[string, EventListener]> = [];
 
@@ -243,12 +251,14 @@ class LiveEngine {
 
   async switchTo(url: string): Promise<void> {
     if (this.destroyed || !url) return;
+
+    // ★ 新 URL 到来时重置坏分片标记（即使上一个分片坏了，也要允许尝试新分片）
+    this.badSegmentMarked = false;
     this.currentUrl = url;
     this.currentFamily = tsFamilyKey(url) ?? url;
     this.teardown();
     tsDiag('player.mount', { url: redactUrl(url) });
 
-    // ★ 同族分片复用探测结果：85→86→87 只差文件名，不必每片都 probe
     let detected = this.detectedByFamily.get(this.currentFamily);
     if (!detected) {
       detected = await detectPlaybackSource(url);
@@ -330,6 +340,8 @@ class LiveEngine {
   private async playMpegts(type: 'flv' | 'mpegts', sourceUrl: string, mode: PlaybackMode) {
     this.destroyMpegts();
     this.firstMetaSeen = false;
+    this.lastDecodedFrames = 0;
+    this.lastSpeed = 0;
     try {
       const mod = await import(/* @vite-ignore */ 'mpegts.js').catch((e: unknown) => {
         tsDiag('mpegts.import.fail', e);
@@ -344,13 +356,13 @@ class LiveEngine {
       }
 
       // ★ 保留追帧失控修复：liveSync / liveBufferLatencyChasing 关闭
-      // ★ 缓冲窗口收紧：autoCleanup 60/30 → 30/10；stash 2MB → 1MB（首帧更快）
+      //   autoCleanup 30/10 保留（比原版 60/30 更积极，但不激进）
       const playerConfig = {
         enableWorker: true,
         enableWorkerForMSE: false,
 
         enableStashBuffer: true,
-        stashInitialSize: 1 * 1024 * 1024,
+        stashInitialSize: 2 * 1024 * 1024,
 
         lazyLoad: false,
 
@@ -384,21 +396,10 @@ class LiveEngine {
       player.load();
       try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
 
-      // ★ 首帧超时：mpegts.create 后 6s 没 MEDIA_INFO 就重试。
-      //   针对 85.ts 这种服务端 TTFB 7s 的分片，6s 触发重试，避免 watchdog 再等 6s。
-      this.clearFirstFrameTimer();
-      this.firstFrameTimer = window.setTimeout(() => {
-        if (this.destroyed || this.firstMetaSeen) return;
-        tsDiag('mpegts.firstFrame.timeout', { elapsed: FIRST_FRAME_TIMEOUT_MS, url: redactUrl(sourceUrl) });
-        this.scheduleRetry();
-      }, FIRST_FRAME_TIMEOUT_MS);
-
-      // ★ H.265 极保守 fail-fast：5 秒 readyState=0 才判定。但只提示不中断，
-      //   因为日志里 86.ts H.265 实际 droppedFrames=0，硬中断会误杀。
+      // ★ H.265 只提示不中断：86.ts 实测 H.265 droppedFrames=0，硬中断会误杀
       this.detectedHevc = false;
       player.on((mpegts.Events as any)?.MEDIA_INFO, (info: any) => {
         this.firstMetaSeen = true;
-        this.clearFirstFrameTimer();
         tsDiag('mpegts.MEDIA_INFO', info);
         const codec = String(info?.videoCodec || '');
         if (codec.startsWith('hvc1') || codec.startsWith('hev1')) {
@@ -422,6 +423,9 @@ class LiveEngine {
         player.on(ev, (info: unknown) => {
           if (name === 'STATISTICS_INFO') {
             const s: any = info;
+            // ★ 记录最新统计，供坏分片检测
+            this.lastSpeed = Number(s?.speed ?? 0);
+            this.lastDecodedFrames = Number(s?.decodedFrames ?? 0);
             tsDiag(`mpegts.${name}`, {
               speed: s?.speed,
               loaderType: s?.loaderType,
@@ -453,12 +457,6 @@ class LiveEngine {
     }
   }
 
-  private clearFirstFrameTimer() {
-    if (this.firstFrameTimer != null) {
-      window.clearTimeout(this.firstFrameTimer);
-      this.firstFrameTimer = null;
-    }
-  }
   private clearHevcTimer() {
     if (this.hevcFailTimer != null) {
       window.clearTimeout(this.hevcFailTimer);
@@ -466,12 +464,10 @@ class LiveEngine {
     }
   }
 
-  // ---------- 诊断 / 看门狗 ----------
   private startDiagnostics() {
     if (this.diagTimer != null) { window.clearInterval(this.diagTimer); this.diagTimer = null; }
     this.diagTick = 0;
     const v = this.video;
-    // 采样频率 1s → 2s，减少日志噪音
     this.diagTimer = window.setInterval(() => {
       if (this.destroyed) return;
       this.diagTick++;
@@ -501,10 +497,10 @@ class LiveEngine {
 
     this.watchdogTimer = window.setInterval(() => {
       if (this.destroyed) return;
+      if (this.badSegmentMarked) return; // 已经标记坏分片，不再动作
       if (this.currentMode !== 'live') return;
 
-      // ★ 极保守缓冲追赶：只在缓冲过大时 1.05x 轻推，不是追帧
-      //   触发条件：buffered > 8s 且还在持续收数据
+      // ★ 极保守缓冲追赶：只在缓冲 >8s 时 1.05x 轻推，不是追帧
       try {
         const b = v.buffered;
         if (b.length) {
@@ -519,18 +515,34 @@ class LiveEngine {
         }
       } catch { /* ignore */ }
 
-      // ★ watchdog 10s → 6s：85.ts 这种 8s 首帧的分片，10s 太长
       if (v.paused) { this.stuckSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
         this.stuckSeconds += 1;
         if (this.stuckSeconds >= WATCHDOG_STUCK_SECONDS) {
-          tsDiag('watchdog.stuck', {
-            seconds: WATCHDOG_STUCK_SECONDS,
-            currentTime: +v.currentTime.toFixed(2),
-            readyState: v.readyState,
-          });
-          this.stuckSeconds = 0;
-          this.scheduleRetry();
+          // ★ 区分两种失败：
+          //   decodedFrames > 0 + readyState >= 1：有数据但播放头不动 → 坏分片（时间戳/关键帧问题）
+          //   decodedFrames = 0 + readyState = 0：无数据 → 网络慢，重试
+          const hasDecoded = this.lastDecodedFrames > 0 && v.readyState >= 1;
+          if (hasDecoded) {
+            tsDiag('segment.bad.detected', {
+              seconds: WATCHDOG_STUCK_SECONDS,
+              readyState: v.readyState,
+              decodedFrames: this.lastDecodedFrames,
+              speed: this.lastSpeed,
+              currentTime: +v.currentTime.toFixed(2),
+            });
+            this.markBadSegment();
+          } else {
+            tsDiag('watchdog.stuck', {
+              seconds: WATCHDOG_STUCK_SECONDS,
+              currentTime: +v.currentTime.toFixed(2),
+              readyState: v.readyState,
+              decodedFrames: this.lastDecodedFrames,
+              speed: this.lastSpeed,
+            });
+            this.stuckSeconds = 0;
+            this.scheduleRetry();
+          }
         }
       } else {
         this.stuckSeconds = 0;
@@ -539,16 +551,34 @@ class LiveEngine {
     }, 1000);
   }
 
-  // ---------- 重试 ----------
+  /**
+   * 坏分片：数据到了（speed > 0）但 decodedFrames 卡住 / currentTime 不动。
+   * 重试同一个 URL 无意义，停止重试，通知上层等待下一个分片。
+   */
+  private markBadSegment() {
+    if (this.badSegmentMarked) return;
+    this.badSegmentMarked = true;
+    if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
+    tsDiag('segment.bad.marked', { url: redactUrl(this.currentUrl) });
+    const snapshot = {
+      readyState: this.video.readyState,
+      decodedFrames: this.lastDecodedFrames,
+      speed: this.lastSpeed,
+    };
+    this.destroyHls();
+    this.destroyMpegts();
+    this.cb.onBadSegment?.(snapshot);
+  }
+
   private scheduleRetry() {
     if (this.destroyed || this.currentMode !== 'live') return;
+    if (this.badSegmentMarked) return;
     if (this.retryTimer != null) return;
-    const now = Date.now();
-    const wait = Math.max(0, 3000 - (now - this.lastRetryAt));
+    const wait = RETRY_INTERVAL_MS;
     tsDiag('retry.schedule', { waitMs: wait, kind: this.currentKind });
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = null;
-      if (this.destroyed || this.currentMode !== 'live') return;
+      if (this.destroyed || this.currentMode !== 'live' || this.badSegmentMarked) return;
       this.lastRetryAt = Date.now();
       tsDiag('retry.fire', { kind: this.currentKind });
       this.restartCurrent();
@@ -577,7 +607,6 @@ class LiveEngine {
     else this.playHls(url);
   }
 
-  // ---------- video 事件 ----------
   private bindVideoEvents() {
     const v = this.video;
 
@@ -605,7 +634,6 @@ class LiveEngine {
     const onSuspend = () => tsDiag('video.event.suspend');
     const onLoadedMetadata = () => {
       this.firstMetaSeen = true;
-      this.clearFirstFrameTimer();
       tsDiag('video.event.loadedmetadata', {
         duration: v.duration, videoWidth: v.videoWidth, videoHeight: v.videoHeight,
       });
@@ -627,7 +655,6 @@ class LiveEngine {
     this.boundVideoListeners = list;
   }
 
-  // ---------- 清理 ----------
   private destroyHls() {
     if (this.hls) {
       try { this.hls.destroy(); } catch { /* ignore */ }
@@ -638,13 +665,11 @@ class LiveEngine {
   private destroyMpegts() {
     if (this.diagTimer != null) { window.clearInterval(this.diagTimer); this.diagTimer = null; }
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
-    this.clearFirstFrameTimer();
     this.clearHevcTimer();
     if (this.mpegtsPlayer) {
       try { this.mpegtsPlayer.destroy(); } catch { /* ignore */ }
       this.mpegtsPlayer = null;
     }
-    // 恢复播放速率，避免影响下一个分片
     try { this.video.playbackRate = 1; } catch { /* ignore */ }
   }
 
@@ -652,6 +677,10 @@ class LiveEngine {
     this.destroyHls();
     this.destroyMpegts();
     this.detectedHevc = false;
+    this.stuckSeconds = 0;
+    this.lastWatchdogTime = 0;
+    this.lastDecodedFrames = 0;
+    this.lastSpeed = 0;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
@@ -675,15 +704,17 @@ function LiveVideoPlayer({
   url,
   onVideoError,
   onModeDetected,
+  onBadSegment,
 }: {
   url: string;
   onVideoError: (msg: string) => void;
   onModeDetected?: (mode: PlaybackMode, reason: string) => void;
+  onBadSegment?: (info: { readyState: number; decodedFrames: number; speed: number }) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const engineRef = useRef<LiveEngine | null>(null);
-  const cbRef = useRef({ onVideoError, onModeDetected });
-  cbRef.current = { onVideoError, onModeDetected };
+  const cbRef = useRef({ onVideoError, onModeDetected, onBadSegment });
+  cbRef.current = { onVideoError, onModeDetected, onBadSegment };
 
   useEffect(() => {
     const v = videoRef.current;
@@ -691,6 +722,7 @@ function LiveVideoPlayer({
     const engine = new LiveEngine(v, {
       onVideoError: (msg) => cbRef.current.onVideoError(msg),
       onModeDetected: (mode, reason) => cbRef.current.onModeDetected?.(mode, reason),
+      onBadSegment: (info) => cbRef.current.onBadSegment?.(info),
     });
     engineRef.current = engine;
     return () => {
@@ -754,6 +786,12 @@ export default function LivePage() {
 
   const handleVideoError = useCallback((msg: string) => {
     if (msg) setReconnectMsg(msg);
+  }, []);
+
+  // ★ 坏分片：显示提示，等待外部 driver 切下一个分片
+  const handleBadSegment = useCallback((info: { readyState: number; decodedFrames: number; speed: number }) => {
+    console.warn('[Live] 坏分片', info);
+    setReconnectMsg('当前分片异常，等待下一分片…');
   }, []);
 
   const reloadLives = useCallback(async () => {
@@ -1104,6 +1142,7 @@ export default function LivePage() {
                     <LiveVideoPlayer
                       url={playbackUrl}
                       onVideoError={handleVideoError}
+                      onBadSegment={handleBadSegment}
                       onModeDetected={(mode, reason) => {
                         setPlayMode(mode);
                         setPlayModeReason(reason);
