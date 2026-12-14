@@ -1,16 +1,14 @@
 // src/renderer/pages/LivePage.tsx
 // ★ 2026-12-13（TS 追帧失控修复版）：
-//   · 根因：liveBufferLatencyChasing 在抖动源上反复触发，currentTime 以 3~8 倍速狂奔，
-//     把播放头追到 buffered.end 之外导致死循环 waiting/canplay。
-//   · 修复：彻底关闭追帧（liveBufferLatencyChasing: false），牺牲实时性换流畅。
-//   · 加回看门狗：10 秒阈值，只在真死锁时才重建播放器。
-//   · H.265 fail-fast 极保守化：仅当 readyState 持续 5 秒为 0 才触发，避免误杀能解码的 H.265 源。
+//   · 彻底关闭追帧（liveBufferLatencyChasing: false），解决 currentTime 狂奔导致的死循环。
+//   · 看门狗 10 秒阈值，H.265 fail-fast 5 秒。
 //
-// ★ 2026-12-14（HLS/m3u8 缓冲空洞优化）：
-//   · 根因：源分片时间戳不连续导致 bufferStalledError 与 bufferSeekOverHole 交替出现，
-//     hls.js 反复"卡住→跳洞→短暂恢复→再卡住"。
-//   · 优化：调大 maxBufferLength / maxBufferHole / nudgeMaxRetry / highBufferWatchdogPeriod，
-//     让 hls.js 优先"等待补齐"而不是"立即跳洞"，减少抖动。
+// ★ 2026-12-14（HLS 缓冲空洞优化）：
+//   · 调大 maxBufferLength / maxBufferHole / nudgeMaxRetry / highBufferWatchdogPeriod。
+//
+// ★ 2026-12-14（HLS nudgeOnVideoHole 过度反应修复）：
+//   · 日志显示 bufferSeekOverHole 的 hole 仅 0.2~0.3s，但 nudgeOnVideoHole 反复触发 seek。
+//   · 关闭 nudgeOnVideoHole，让小空洞由正常缓冲机制覆盖，而非主动跳转。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -251,13 +249,9 @@ function LiveVideoPlayer({
     }
 
     /**
-     * ★ 2026-12-14（HLS/m3u8 缓冲空洞优化）：
-     *   针对 bufferStalledError + bufferSeekOverHole 交替出现的源：
-     *   · maxBufferLength 20→30、maxMaxBufferLength 60 —— 缓冲目标更长，抗分片加载慢；
-     *   · maxBufferHole 0.5→1.5 —— 容忍分片间小间隙，优先等待补齐而非立即跳洞；
-     *   · nudgeMaxRetry 3→5、nudgeOffset 0.1→0.2 —— 停滞时微调更积极，减少跳洞；
-     *   · highBufferWatchdogPeriod 3→5 —— 判断停滞前多等 2 秒，避免过早干预。
-     *   非致命错误完全交给 hls.js 自愈，只在 fatal 时才重连/恢复。
+     * ★ 2026-12-14（nudgeOnVideoHole 过度反应修复）：
+     *   日志显示 bufferSeekOverHole 的 hole 仅 0.2~0.3s，但 nudgeOnVideoHole 反复触发 seek。
+     *   关闭 nudgeOnVideoHole，让小空洞由正常缓冲覆盖，不再主动跳转。
      */
     function playHls(sourceUrl: string) {
       destroyHls();
@@ -268,22 +262,22 @@ function LiveVideoPlayer({
         enableWorker: true,
         lowLatencyMode: false,
 
-        // 缓冲目标更长，减少分片加载慢导致的 bufferStalledError
         maxBufferLength: 30,
         maxMaxBufferLength: 60,
         backBufferLength: 30,
 
-        // 容忍更大的缓冲空洞，减少 bufferSeekOverHole 触发频率
+        // ★ 关键改动：关闭视频空洞主动 seek
+        //   默认 true 时，每次遇到视频缓冲空洞都会 seek 来刷新渲染管线，
+        //   对于本源的 0.2s 小空洞属于过度反应，造成周期性卡顿。
+        nudgeOnVideoHole: false,
+
+        // 空洞容忍度保持不变，让加载时的小间隙被正常覆盖
         maxBufferHole: 1.5,
 
-        // 停滞时微调更积极，给 gap-controller 更多自愈机会
         nudgeMaxRetry: 5,
         nudgeOffset: 0.2,
-
-        // 判断停滞前多等 2 秒，避免过早干预
         highBufferWatchdogPeriod: 5,
 
-        // 网络超时与重试
         manifestLoadingTimeOut: 15000,
         manifestLoadingMaxRetry: 6,
         manifestLoadingRetryDelay: 500,
@@ -308,9 +302,7 @@ function LiveVideoPlayer({
           reason: data?.reason, url: data?.url,
         });
         if (destroyed) return;
-        // 非致命错误交给 hls.js 内部自愈，不做额外干预
         if (!data?.fatal) return;
-        // 致命错误才触发重连
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
           try { hls.startLoad(); } catch { /* ignore */ }
           scheduleRetry();
@@ -337,30 +329,19 @@ function LiveVideoPlayer({
           return;
         }
 
-        // ★ 2026-12-13 追帧失控修复版配置：
-        //   · liveBufferLatencyChasing: false —— 彻底关闭追帧，这是修复抖动的关键。
-        //   · liveSync: false —— 同样关闭，避免任何形式的播放速率调整。
-        //   · stashInitialSize 2MB —— 初始缓冲用足，让开播前多积累一些数据。
-        //   · autoCleanup 60/30 —— 缩短清理窗口。
         const playerConfig = {
           enableWorker: true,
           enableWorkerForMSE: false,
-
           enableStashBuffer: true,
           stashInitialSize: 2 * 1024 * 1024,
-
           lazyLoad: false,
-
           liveSync: false,
           liveBufferLatencyChasing: false,
           liveBufferLatencyChasingOnPaused: false,
-
           accurateSeek: false,
-
           autoCleanupSourceBuffer: true,
           autoCleanupMaxBackwardDuration: 60,
           autoCleanupMinBackwardDuration: 30,
-
           deferLoadAfterSourceOpen: true,
           fixAudioTimestampGap: true,
           reuseRedirectedURL: true,
@@ -378,7 +359,6 @@ function LiveVideoPlayer({
         player.load();
         try { player.play(); } catch (e) { tsDiag('mpegts.play.throw', e); }
 
-        // H.265 极保守 fail-fast：仅在 readyState 持续 5 秒为 0 才中断。
         let detectedHevc = false;
         player.on((mpegts.Events as any)?.MEDIA_INFO, (info: any) => {
           tsDiag('mpegts.MEDIA_INFO', info);
@@ -415,7 +395,6 @@ function LiveVideoPlayer({
           });
         }
 
-        // video 状态采样
         let diagTick = 0;
         diagTimer = window.setInterval(() => {
           if (destroyed) return;
@@ -437,7 +416,6 @@ function LiveVideoPlayer({
           });
         }, 1000);
 
-        // 卡顿看门狗：10 秒阈值，仅在真死锁时重建
         let lastWatchdogTime = 0;
         let stuckSeconds = 0;
         watchdogTimer = window.setInterval(() => {
@@ -841,7 +819,7 @@ export default function LivePage() {
         <button
           type="button"
           onClick={handleCopyDiag}
-          title="复制最近 800 条 TS/HLS 诊断日志到剪贴板，同时 DevTools Console 里也能看到"
+          title="复制最近 800 条 TS/HLS 诊断日志到剪贴板"
           style={{
             marginLeft: 12, padding: '2px 10px', borderRadius: 4,
             border: '1px solid #555', background: diagCopied ? '#2e7d32' : '#333',
