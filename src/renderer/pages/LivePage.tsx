@@ -1,12 +1,10 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-14（HLS append 卡住检测版）：
-//   · 20s 有 loadedmetadata 但 buffered 仍空 → append 卡住，提示切线路，不再空等。
-//   · 30s 连 loadedmetadata 都没有 → 源端/init 段问题，提示无法加载。
-//   · 45s 仍无首帧才 retry，且避免重复提示。
-//   · 播放过一次后 currentTime 30s 不动才 retry。
-//   · 非 fatal 的 fragParsingError/bufferSeekOverHole/bufferStalledError 全部忽略，
-//     交 hls.js 自己恢复。只有 fatal 才 startLoad/recoverMediaError/retry。
-//   · AbortError 视为正常。
+// ★ 2026-12-14（HLS 慢启动宽容版）：
+//   · 1035_1 湖南卫视实测首帧 24s，20s appendStuck 误判。改为 30s 提示“加载缓慢”但不中断，60s 才 retry。
+//   · maxBufferHole 1.0→1.5，源端分片边界 400~600ms 空洞不再频繁 nudging。
+//   · detectStallWithCurrentTimeMs 4000→6000，nudging 后短暂 stall 不再频繁报。
+//   · currentTime>0.1 即视为播放成功，即使 buffered 很小。
+//   · 非 fatal 的 fragParsingError/bufferSeekOverHole/bufferStalledError 全部忽略。
 //   · TS 分支保持上一版行为不变。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
@@ -184,14 +182,12 @@ const RETRY_INTERVAL_MS = 2000;
 const SLOW_SPEED_THRESHOLD = 150;
 const SLOW_SPEED_DURATION = 8;
 
-// ★ HLS 阈值
-//   20s：有 metadata 但无 buffer → append 卡住，提示切线路
-//   30s：无 metadata → 源端/init 段问题，提示无法加载
-//   45s：仍无首帧 → retry
-//   播放过后 30s 不动 → retry
-const HLS_FIRST_FRAME_GRACE_SECONDS = 45;
-const HLS_APPEND_STUCK_SECONDS = 20;
-const HLS_NO_METADATA_SECONDS = 30;
+// ★ HLS 阈值（本版核心改动）
+//   1035_1 湖南卫视实测首帧 24s，20s appendStuck 误判。
+//   改为：30s 提示“加载缓慢”但不中断；45s 无 metadata 提示无法加载；60s 才 retry。
+const HLS_FIRST_FRAME_GRACE_SECONDS = 60;
+const HLS_APPEND_STUCK_SECONDS = 30;
+const HLS_NO_METADATA_SECONDS = 45;
 const HLS_MIDSTREAM_STUCK_SECONDS = 30;
 const HLS_RETRY_INTERVAL_MS = 6000;
 
@@ -285,7 +281,7 @@ class LiveEngine {
     this.safePlay();
   }
 
-  // ---------- HLS：交给 hls.js 自己恢复 + append 卡住检测 ----------
+  // ---------- HLS：交给 hls.js 自己恢复 + 慢启动宽容 ----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
@@ -297,12 +293,14 @@ class LiveEngine {
       backBufferLength: 30,
       maxBufferLength: 20,
 
-      detectStallWithCurrentTimeMs: 4000,
+      // ★ 放宽 stall/gap 判定
+      detectStallWithCurrentTimeMs: 6000,   // 4000 → 6000
       highBufferWatchdogPeriod: 8,
-      maxBufferHole: 1.0,
+      maxBufferHole: 1.5,                    // 1.0 → 1.5，源端洞 400~600ms，1.0 卡边界
       nudgeOffset: 0.3,
       nudgeMaxRetry: 8,
 
+      // ★ 分片失败多给几次机会
       fragLoadingMaxRetry: 8,
       fragLoadingRetryDelay: 1500,
       fragLoadingTimeOut: 40000,
@@ -352,7 +350,7 @@ class LiveEngine {
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
-  // ---------- HLS 看门狗：真死锁才兜底 ----------
+  // ---------- HLS 看门狗：慢启动宽容 ----------
   private startHlsWatchdog() {
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
     const v = this.video;
@@ -367,6 +365,7 @@ class LiveEngine {
       if (this.destroyed) return;
       if (this.currentMode !== 'live') return;
 
+      // ★ currentTime 推进过即视为播放成功，即使 buffered 很小
       if (v.currentTime > 0.1) this.hlsHasPlayedOnce = true;
 
       if (!this.hlsHasPlayedOnce) {
@@ -374,31 +373,33 @@ class LiveEngine {
         const buf = v.buffered;
         const hasBuffer = buf.length > 0 && buf.end(buf.length - 1) > buf.start(buf.length - 1);
 
-        // ★ 20s：有 loadedmetadata 但无 buffer → append 卡住
+        // ★ 30s：有 metadata 但仍无 buffer → 提示加载缓慢，不中断
+        //   1035_1 实测 24s 才 append 成功，30s 阈值不误杀
         if (elapsed >= HLS_APPEND_STUCK_SECONDS && v.readyState >= 1 && !hasBuffer && !stuckNotified) {
           stuckNotified = true;
           tsDiag('hls.watchdog.appendStuck', {
             elapsed: Math.round(elapsed),
             readyState: v.readyState,
+            currentTime: +v.currentTime.toFixed(2),
             buffered: bufferSnapshot(v),
           });
-          this.cb.onVideoError('该线路在当前播放器上无法播放，建议切换其他线路');
-          return;
+          this.cb.onVideoError('该线路加载缓慢，请稍候或切换其他线路');
+          // 不 return，继续等；60s 仍未出首帧才 retry
         }
 
-        // ★ 30s：连 loadedmetadata 都没有 → 源端/init 段问题
+        // ★ 45s：连 loadedmetadata 都没有 → 源端/init 段问题
         if (elapsed >= HLS_NO_METADATA_SECONDS && v.readyState === 0 && !stuckNotified) {
           stuckNotified = true;
           tsDiag('hls.watchdog.noMetadata', { elapsed: Math.round(elapsed) });
           this.cb.onVideoError('该线路无法加载，建议切换其他线路');
-          return;
         }
 
-        // ★ 45s：仍无首帧 → retry，重置计时与提示标志
+        // ★ 60s：仍无首帧 → retry
         if (elapsed >= HLS_FIRST_FRAME_GRACE_SECONDS) {
           tsDiag('hls.watchdog.firstFrameTimeout', {
             elapsed: Math.round(elapsed),
             readyState: v.readyState,
+            currentTime: +v.currentTime.toFixed(2),
             buffered: bufferSnapshot(v),
           });
           this.scheduleRetry();
