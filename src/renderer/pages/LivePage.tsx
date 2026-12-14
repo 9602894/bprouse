@@ -1,10 +1,11 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-14（HLS 交给 hls.js 自己恢复版）：
-//   · HLS 首帧宽容 45s，currentTime 不动 30s 才 retry。
+// ★ 2026-12-14（HLS append 卡住检测版）：
+//   · 20s 有 loadedmetadata 但 buffered 仍空 → append 卡住，提示切线路，不再空等。
+//   · 30s 连 loadedmetadata 都没有 → 源端/init 段问题，提示无法加载。
+//   · 45s 仍无首帧才 retry，且避免重复提示。
+//   · 播放过一次后 currentTime 30s 不动才 retry。
 //   · 非 fatal 的 fragParsingError/bufferSeekOverHole/bufferStalledError 全部忽略，
-//     只记日志，不提示、不 retry。酷9能播 1035_1/1032_1，说明 hls.js 自己能扛。
-//   · fragLoadingMaxRetry 8、maxBufferHole 1.0、nudgeMaxRetry 8，给 hls.js 更多空间。
-//   · 只有 fatal 才动作，先 startLoad/recoverMediaError，失败才重启。
+//     交 hls.js 自己恢复。只有 fatal 才 startLoad/recoverMediaError/retry。
 //   · AbortError 视为正常。
 //   · TS 分支保持上一版行为不变。
 import { useEffect, useRef, useState, useCallback } from 'react';
@@ -183,8 +184,14 @@ const RETRY_INTERVAL_MS = 2000;
 const SLOW_SPEED_THRESHOLD = 150;
 const SLOW_SPEED_DURATION = 8;
 
-// ★ HLS 阈值：交给 hls.js 自己恢复，前端只在真死锁时兜底
+// ★ HLS 阈值
+//   20s：有 metadata 但无 buffer → append 卡住，提示切线路
+//   30s：无 metadata → 源端/init 段问题，提示无法加载
+//   45s：仍无首帧 → retry
+//   播放过后 30s 不动 → retry
 const HLS_FIRST_FRAME_GRACE_SECONDS = 45;
+const HLS_APPEND_STUCK_SECONDS = 20;
+const HLS_NO_METADATA_SECONDS = 30;
 const HLS_MIDSTREAM_STUCK_SECONDS = 30;
 const HLS_RETRY_INTERVAL_MS = 6000;
 
@@ -263,7 +270,6 @@ class LiveEngine {
     const p = this.video.play();
     if (p && typeof p.catch === 'function') {
       p.catch((e: any) => {
-        // ★ AbortError 是正常的：play() 被后续 load()/loadSource() 打断，不当作错误
         if (e?.name === 'AbortError') {
           tsDiag('video.play.abort', { message: e?.message });
           return;
@@ -279,28 +285,24 @@ class LiveEngine {
     this.safePlay();
   }
 
-  // ---------- HLS：交给 hls.js 自己恢复 ----------
+  // ---------- HLS：交给 hls.js 自己恢复 + append 卡住检测 ----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
     tsDiag('hls.create', { sourceUrl: redactUrl(sourceUrl) });
 
-    // ★ 大幅放宽容错，让 hls.js 自己扛。酷9能播 1035_1/1032_1 这种有坏分片/坏音频头的流，
-    //   说明 hls.js 自己跳分片、跳过坏帧、nudging 就够了，前端不该叠加干预。
     const hls = new Hls({
       enableWorker: true,
       lowLatencyMode: false,
       backBufferLength: 30,
       maxBufferLength: 20,
 
-      // 放宽 stall/gap 判定，给 hls.js 更多时间自己恢复
       detectStallWithCurrentTimeMs: 4000,
       highBufferWatchdogPeriod: 8,
       maxBufferHole: 1.0,
       nudgeOffset: 0.3,
       nudgeMaxRetry: 8,
 
-      // 分片失败多给几次机会
       fragLoadingMaxRetry: 8,
       fragLoadingRetryDelay: 1500,
       fragLoadingTimeOut: 40000,
@@ -309,6 +311,8 @@ class LiveEngine {
       manifestLoadingMaxRetry: 8,
       manifestLoadingRetryDelay: 500,
       levelLoadingTimeOut: 20000,
+
+      appendErrorMaxRetry: 10,
 
       xhrSetup: (xhr: XMLHttpRequest) => { xhr.withCredentials = false; },
     });
@@ -323,9 +327,6 @@ class LiveEngine {
     });
 
     hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
-      // ★ 所有错误只记日志，不主动 retry。
-      //   fragParsingError / bufferStalledError / bufferSeekOverHole 等非 fatal 全部忽略，
-      //   让 hls.js 自己跳分片、nudging、追帧。
       tsDiag('hls.error', {
         fatal: data?.fatal, type: data?.type, details: data?.details,
         reason: data?.reason, url: data?.url ? redactUrl(data.url) : undefined,
@@ -333,7 +334,6 @@ class LiveEngine {
       if (this.destroyed) return;
       if (!data?.fatal) return;
 
-      // 只有 fatal 才动手
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
         try { hls.startLoad(); } catch { /* ignore */ }
         this.scheduleRetry();
@@ -361,6 +361,7 @@ class LiveEngine {
     this.firstCanPlaySeen = false;
     this.hlsHasPlayedOnce = false;
     let firstFrameStartAt = Date.now();
+    let stuckNotified = false;
 
     this.watchdogTimer = window.setInterval(() => {
       if (this.destroyed) return;
@@ -368,24 +369,46 @@ class LiveEngine {
 
       if (v.currentTime > 0.1) this.hlsHasPlayedOnce = true;
 
-      // ★ 首帧阶段：给 hls.js 充分时间（45s），不干扰它跳空分片、追直播边缘
       if (!this.hlsHasPlayedOnce) {
         const elapsed = (Date.now() - firstFrameStartAt) / 1000;
+        const buf = v.buffered;
+        const hasBuffer = buf.length > 0 && buf.end(buf.length - 1) > buf.start(buf.length - 1);
+
+        // ★ 20s：有 loadedmetadata 但无 buffer → append 卡住
+        if (elapsed >= HLS_APPEND_STUCK_SECONDS && v.readyState >= 1 && !hasBuffer && !stuckNotified) {
+          stuckNotified = true;
+          tsDiag('hls.watchdog.appendStuck', {
+            elapsed: Math.round(elapsed),
+            readyState: v.readyState,
+            buffered: bufferSnapshot(v),
+          });
+          this.cb.onVideoError('该线路在当前播放器上无法播放，建议切换其他线路');
+          return;
+        }
+
+        // ★ 30s：连 loadedmetadata 都没有 → 源端/init 段问题
+        if (elapsed >= HLS_NO_METADATA_SECONDS && v.readyState === 0 && !stuckNotified) {
+          stuckNotified = true;
+          tsDiag('hls.watchdog.noMetadata', { elapsed: Math.round(elapsed) });
+          this.cb.onVideoError('该线路无法加载，建议切换其他线路');
+          return;
+        }
+
+        // ★ 45s：仍无首帧 → retry，重置计时与提示标志
         if (elapsed >= HLS_FIRST_FRAME_GRACE_SECONDS) {
           tsDiag('hls.watchdog.firstFrameTimeout', {
             elapsed: Math.round(elapsed),
             readyState: v.readyState,
-            currentTime: +v.currentTime.toFixed(2),
             buffered: bufferSnapshot(v),
           });
           this.scheduleRetry();
           firstFrameStartAt = Date.now();
+          stuckNotified = false;
         }
         return;
       }
 
-      // ★ 播放过之后：currentTime 30s 不动才 retry。
-      //   酷9能播 1035_1 这种空分片多的台，是因为它肯等 hls.js 自己跳过去。
+      // ★ 播放过之后：currentTime 30s 不动才 retry
       if (v.paused) { this.stuckSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
 
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
