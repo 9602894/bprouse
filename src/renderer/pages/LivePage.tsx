@@ -1,9 +1,11 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-14（HLS 首帧宽容版）：
-//   · HLS 首帧宽容 25s（1035_1/1012_1 实测首帧 8~10s，10s watchdog 太紧）。
-//   · HLS watchdog 只在 currentTime > 0 后生效，首帧阶段完全交给 hls.js。
-//   · fragParsingError 非 fatal，不打断 hls.js 自己跳分片。
-//   · AbortError 视为正常，不当作错误。
+// ★ 2026-12-14（HLS 交给 hls.js 自己恢复版）：
+//   · HLS 首帧宽容 45s，currentTime 不动 30s 才 retry。
+//   · 非 fatal 的 fragParsingError/bufferSeekOverHole/bufferStalledError 全部忽略，
+//     只记日志，不提示、不 retry。酷9能播 1035_1/1032_1，说明 hls.js 自己能扛。
+//   · fragLoadingMaxRetry 8、maxBufferHole 1.0、nudgeMaxRetry 8，给 hls.js 更多空间。
+//   · 只有 fatal 才动作，先 startLoad/recoverMediaError，失败才重启。
+//   · AbortError 视为正常。
 //   · TS 分支保持上一版行为不变。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
@@ -181,12 +183,9 @@ const RETRY_INTERVAL_MS = 2000;
 const SLOW_SPEED_THRESHOLD = 150;
 const SLOW_SPEED_DURATION = 8;
 
-// ★ HLS 阈值（本版核心改动）
-//   HLS 首帧实测 8~10s，源端还有空分片（fragParsingError），必须给足时间。
-//   FIRST_FRAME：首帧宽容 25s，hls.js 自己会跳空分片、追直播边缘。
-//   MIDSTREAM：currentTime > 0 后的中途卡顿阈值 10s。
-const HLS_FIRST_FRAME_GRACE_SECONDS = 25;
-const HLS_MIDSTREAM_STUCK_SECONDS = 10;
+// ★ HLS 阈值：交给 hls.js 自己恢复，前端只在真死锁时兜底
+const HLS_FIRST_FRAME_GRACE_SECONDS = 45;
+const HLS_MIDSTREAM_STUCK_SECONDS = 30;
 const HLS_RETRY_INTERVAL_MS = 6000;
 
 class LiveEngine {
@@ -215,7 +214,7 @@ class LiveEngine {
   private stuckSeconds = 0;
   private diagTick = 0;
   private firstCanPlaySeen = false;
-  private hlsHasPlayedOnce = false;   // ★ HLS: currentTime 是否曾经 > 0
+  private hlsHasPlayedOnce = false;
 
   private lastDecodedFrames = 0;
   private lastSpeed = 0;
@@ -280,39 +279,36 @@ class LiveEngine {
     this.safePlay();
   }
 
-  // ---------- HLS ----------
+  // ---------- HLS：交给 hls.js 自己恢复 ----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
     tsDiag('hls.create', { sourceUrl: redactUrl(sourceUrl) });
 
-    // ★ HLS 抖动源容错 + 首帧宽容配置
-    //   detectStallWithCurrentTimeMs：默认 1250ms 太激进，源每 4~5s 卡一次会频繁报 stall。
-    //   highBufferWatchdogPeriod：默认 3s 太急，让 hls.js 缓一缓再判空洞。
-    //   maxBufferHole：容忍 0.5s 以内的空洞，避免分片边界缝隙就 seekOverHole。
-    //   nudgeMaxRetry：默认 3 次 nudging 失败即 fatal，调到 5 次。
-    //   fragLoadingMaxRetry：分片解析失败（含空分片 fragParsingError）多给几次机会。
-    //   fragLoadingRetryDelay：重试间隔 1.5s，给源端空分片后下一个分片一点时间。
+    // ★ 大幅放宽容错，让 hls.js 自己扛。酷9能播 1035_1/1032_1 这种有坏分片/坏音频头的流，
+    //   说明 hls.js 自己跳分片、跳过坏帧、nudging 就够了，前端不该叠加干预。
     const hls = new Hls({
       enableWorker: true,
       lowLatencyMode: false,
       backBufferLength: 30,
       maxBufferLength: 20,
 
-      detectStallWithCurrentTimeMs: 3000,
-      highBufferWatchdogPeriod: 6,
-      maxBufferHole: 0.5,
-      nudgeOffset: 0.2,
-      nudgeMaxRetry: 5,
+      // 放宽 stall/gap 判定，给 hls.js 更多时间自己恢复
+      detectStallWithCurrentTimeMs: 4000,
+      highBufferWatchdogPeriod: 8,
+      maxBufferHole: 1.0,
+      nudgeOffset: 0.3,
+      nudgeMaxRetry: 8,
 
-      fragLoadingMaxRetry: 5,
+      // 分片失败多给几次机会
+      fragLoadingMaxRetry: 8,
       fragLoadingRetryDelay: 1500,
-      fragLoadingTimeOut: 30000,
+      fragLoadingTimeOut: 40000,
 
-      manifestLoadingTimeOut: 15000,
-      manifestLoadingMaxRetry: 6,
+      manifestLoadingTimeOut: 20000,
+      manifestLoadingMaxRetry: 8,
       manifestLoadingRetryDelay: 500,
-      levelLoadingTimeOut: 15000,
+      levelLoadingTimeOut: 20000,
 
       xhrSetup: (xhr: XMLHttpRequest) => { xhr.withCredentials = false; },
     });
@@ -327,16 +323,17 @@ class LiveEngine {
     });
 
     hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
+      // ★ 所有错误只记日志，不主动 retry。
+      //   fragParsingError / bufferStalledError / bufferSeekOverHole 等非 fatal 全部忽略，
+      //   让 hls.js 自己跳分片、nudging、追帧。
       tsDiag('hls.error', {
         fatal: data?.fatal, type: data?.type, details: data?.details,
         reason: data?.reason, url: data?.url ? redactUrl(data.url) : undefined,
       });
       if (this.destroyed) return;
-
-      // ★ fragParsingError / bufferStalledError / seekOverHole 都是非 fatal，hls.js 内部有恢复机制。
-      //   不要叠加我们的 retry，否则会和 hls.js 的跳分片/追帧互相打断（日志里 AbortError 就是这么来的）。
       if (!data?.fatal) return;
 
+      // 只有 fatal 才动手
       if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
         try { hls.startLoad(); } catch { /* ignore */ }
         this.scheduleRetry();
@@ -355,10 +352,7 @@ class LiveEngine {
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
-  // ---------- HLS 专用看门狗 ----------
-  //   ★ 只做最后兜底：currentTime 曾经 > 0 后，连续 10s 不动才重启。
-  //   首帧阶段完全交给 hls.js：hls.js 自己会跳过空分片、追直播边缘，
-  //   实测 8~10s 首帧是正常的，如果 watchdog 在首帧阶段介入会打断 hls.js 恢复。
+  // ---------- HLS 看门狗：真死锁才兜底 ----------
   private startHlsWatchdog() {
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
     const v = this.video;
@@ -372,12 +366,9 @@ class LiveEngine {
       if (this.destroyed) return;
       if (this.currentMode !== 'live') return;
 
-      // ★ 记录是否曾经播放过（currentTime > 0.1）
-      if (v.currentTime > 0.1) {
-        this.hlsHasPlayedOnce = true;
-      }
+      if (v.currentTime > 0.1) this.hlsHasPlayedOnce = true;
 
-      // ★ 首帧阶段：只做超长兜底（25s），不打断 hls.js
+      // ★ 首帧阶段：给 hls.js 充分时间（45s），不干扰它跳空分片、追直播边缘
       if (!this.hlsHasPlayedOnce) {
         const elapsed = (Date.now() - firstFrameStartAt) / 1000;
         if (elapsed >= HLS_FIRST_FRAME_GRACE_SECONDS) {
@@ -393,20 +384,21 @@ class LiveEngine {
         return;
       }
 
-      // ★ 播放过之后：currentTime 连续 10s 不动才重启
+      // ★ 播放过之后：currentTime 30s 不动才 retry。
+      //   酷9能播 1035_1 这种空分片多的台，是因为它肯等 hls.js 自己跳过去。
       if (v.paused) { this.stuckSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
 
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
         this.stuckSeconds += 1;
-        if (this.stuckSeconds === 3) {
-          tsDiag('hls.watchdog.suspect3s', {
+        if (this.stuckSeconds === 10) {
+          tsDiag('hls.watchdog.suspect10s', {
             readyState: v.readyState,
             currentTime: +v.currentTime.toFixed(2),
             buffered: bufferSnapshot(v),
           });
         }
         if (this.stuckSeconds >= HLS_MIDSTREAM_STUCK_SECONDS) {
-          tsDiag('hls.watchdog.stuck10s', {
+          tsDiag('hls.watchdog.stuck30s', {
             readyState: v.readyState,
             currentTime: +v.currentTime.toFixed(2),
             buffered: bufferSnapshot(v),
