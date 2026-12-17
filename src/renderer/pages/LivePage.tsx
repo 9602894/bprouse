@@ -14,6 +14,13 @@
 //   · benign 错误（bufferStalledError/bufferSeekOverHole/bufferNudgeOnStall/fragParsingError）30s 节流打日志。
 //   · HLS 看门狗识别“贴边等待”：距 buffered.end <0.5s 时不计入 midstream stuck，连续 8s 贴边才 retry。
 //   · TS 分支保持上一版行为不变。
+// ★ 2026-12-17（酷9 兼容版）：
+//   · 酷9能播的源 hls.js 不应快失败：fragParsingError 交给 hls.js 自己跳片，连续 5 次才 retry。
+//   · liveSyncDurationCount 3→5、liveMaxLatencyDurationCount 6→10，给分片生成延迟留余量。
+//   · maxBufferHole 0.4→0.25、nudgeOffset 0.2→0.15、nudgeMaxRetry 12→15、新增 skipBufferHolePadding=0.1。
+//   · 看门狗“真无响应”判定改用 fragLoadingStarted===0（不是 fragLoadedCount），20s 才快失败。
+//   · 显式 useNativeHLS:false，确保始终走 hls.js MSE 路径。
+//   · TS 分支保持上一版行为不变。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -196,7 +203,9 @@ const HLS_APPEND_STUCK_SECONDS = 30;
 const HLS_NO_METADATA_SECONDS = 45;
 const HLS_MIDSTREAM_STUCK_SECONDS = 30;
 const HLS_RETRY_INTERVAL_MS = 6000;
-const HLS_EDGE_WAIT_SECONDS = 8;   // ★ 新增：贴边等待超过 8s 才 retry
+const HLS_EDGE_WAIT_SECONDS = 8;          // 贴边等待超过 8s 才 retry
+const HLS_NO_FRAG_START_SECONDS = 20;     // ★ manifest 后 20s 连 fragLoading 都没发起才快失败
+const HLS_FRAG_PARSE_ERR_RETRY = 5;       // ★ fragParsingError 连续 5 次才 retry（交给 hls.js 自己跳片）
 
 class LiveEngine {
   private video: HTMLVideoElement;
@@ -232,7 +241,11 @@ class LiveEngine {
   private slowSpeedSeconds = 0;
   private badSegmentMarked = false;
   private lastRateLogged = 1;
-  private lastBenignDiagAt = 0;   // ★ 新增：benign 错误日志节流
+  private lastBenignDiagAt = 0;      // benign 错误日志节流
+  private fragParsingErrors = 0;     // ★ fragParsingError 计数
+  private fragLoadingStarted = 0;    // ★ fragLoading 发起计数（判断源是否有响应）
+  private fragLoadedCount = 0;       // ★ fragLoaded 成功计数（仅用于 diag）
+  private hlsManifestAt = 0;         // ★ manifest 解析时间戳
 
   private boundVideoListeners: Array<[string, EventListener]> = [];
 
@@ -289,7 +302,7 @@ class LiveEngine {
     this.safePlay();
   }
 
-  // ---------- HLS：分片边界洞优化 ----------
+  // ---------- HLS：酷9 兼容（交给 hls.js 自己跳片/过洞，不打断） ----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
@@ -298,27 +311,28 @@ class LiveEngine {
     const hls = new Hls({
       enableWorker: true,
       lowLatencyMode: false,
+      useNativeHLS: false,            // ★ 始终走 hls.js MSE 路径
       backBufferLength: 30,
 
       // ★ 缓冲加大：给足余量，避免贴边
-      maxBufferLength: 60,            // 20 → 60
+      maxBufferLength: 60,
       maxMaxBufferLength: 90,
       maxBufferSize: 60 * 1000 * 1000,
 
-      // ★ 洞阈值必须 < 实际洞宽（0.16s），才能触发 nudge seek 而不是误判
-      //   hls.js 语义：gap <= maxBufferHole 走 nudge；gap > maxBufferHole 直接 seek
-      //   源端 5s 分片 + 160ms 洞，0.4 让 0.16s 走 nudge（正确），1s 真洞走 seek
-      maxBufferHole: 0.4,             // 1.5 → 0.4（HLS 与 TS 语义相反，不可共用）
-      nudgeOffset: 0.2,               // 0.3 → 0.2
-      nudgeMaxRetry: 12,              // 8 → 12
+      // ★ 洞阈值：洞 < maxBufferHole 走 nudge，> maxBufferHole 直接 seek
+      //   源端 5s 分片 + 160ms 洞，0.25 让 0.16s 走 nudge，1s 真洞走 seek
+      maxBufferHole: 0.25,            // 0.4 → 0.25
+      nudgeOffset: 0.15,              // 0.2 → 0.15
+      nudgeMaxRetry: 15,              // 12 → 15
+      skipBufferHolePadding: 0.1,     // 新增：跳洞后不让 currentTime 被取整卡住
 
       // ★ 缩短 stall 检测，贴边 3s 就 nudge，无感
-      detectStallWithCurrentTimeMs: 3000,  // 6000 → 3000
-      highBufferWatchdogPeriod: 4,         // 8 → 4
+      detectStallWithCurrentTimeMs: 3000,
+      highBufferWatchdogPeriod: 4,
 
-      // ★ live 同步：固定延迟 3 片 = 15s，避免 currentTime 跳变追赶
-      liveSyncDurationCount: 3,
-      liveMaxLatencyDurationCount: 6,
+      // ★ live 同步：5 片 = 25s 延迟，给分片生成延迟留余量
+      liveSyncDurationCount: 5,           // 3 → 5
+      liveMaxLatencyDurationCount: 10,    // 6 → 10
       liveDurationInfinity: true,
 
       // ★ 分片重试保持宽容
@@ -329,7 +343,7 @@ class LiveEngine {
       manifestLoadingMaxRetry: 8,
       manifestLoadingRetryDelay: 500,
       levelLoadingTimeOut: 20000,
-      appendErrorMaxRetry: 12,        // 10 → 12
+      appendErrorMaxRetry: 12,
 
       xhrSetup: (xhr: XMLHttpRequest) => { xhr.withCredentials = false; },
     });
@@ -339,19 +353,52 @@ class LiveEngine {
 
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       tsDiag('hls.manifestParsed');
+      this.hlsManifestAt = Date.now();
       if (this.destroyed) return;
       this.safePlay();
+    });
+
+    // ★ fragLoading 发起计数：判断源是否有响应
+    hls.on(Hls.Events.FRAG_LOADING, () => {
+      this.fragLoadingStarted += 1;
+      if (this.fragLoadingStarted === 1) {
+        tsDiag('hls.fragLoading.first', { sinceManifestMs: this.hlsManifestAt ? Date.now() - this.hlsManifestAt : -1 });
+      }
+    });
+
+    // ★ fragLoaded 成功计数 + 重置 fragParsingError（偶发一次不算坏源）
+    hls.on(Hls.Events.FRAG_LOADED, () => {
+      this.fragLoadedCount += 1;
+      if (this.fragParsingErrors > 0) {
+        tsDiag('hls.fragParsingError.recovered', { totalLoaded: this.fragLoadedCount });
+        this.fragParsingErrors = 0;
+      }
     });
 
     hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
       const details = String(data?.details || '');
 
-      // ★ 源端 5s 分片 + 160ms 洞的常态错误，不打日志不处理
+      // ★ fragParsingError：交给 hls.js 自己跳片，连续 5 次才 retry
+      if (details === 'fragParsingError') {
+        this.fragParsingErrors += 1;
+        tsDiag('hls.fragParsingError', {
+          count: this.fragParsingErrors,
+          reason: data?.reason,
+          url: data?.url ? redactUrl(data.url) : undefined,
+        });
+        if (this.fragParsingErrors >= HLS_FRAG_PARSE_ERR_RETRY && !this.destroyed) {
+          tsDiag('hls.source.noMedia.persistent', { count: this.fragParsingErrors });
+          this.cb.onVideoError('该线路分片异常，尝试重连…');
+          this.scheduleRetry();
+        }
+        return;
+      }
+
+      // ★ 其余 benign 错误 30s 节流打日志，不处理
       const BENIGN = new Set([
         'bufferStalledError',
         'bufferSeekOverHole',
         'bufferNudgeOnStall',
-        'fragParsingError',
       ]);
       if (!data?.fatal && BENIGN.has(details)) {
         const now = Date.now();
@@ -387,7 +434,7 @@ class LiveEngine {
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
-  // ---------- HLS 看门狗：慢启动宽容 + 贴边识别 ----------
+  // ---------- HLS 看门狗：慢启动宽容 + 贴边识别 + 真无响应快失败 ----------
   private startHlsWatchdog() {
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
     const v = this.video;
@@ -397,7 +444,7 @@ class LiveEngine {
     this.hlsHasPlayedOnce = false;
     let firstFrameStartAt = Date.now();
     let stuckNotified = false;
-    let edgeWaitSeconds = 0;   // ★ 贴边等待计数
+    let edgeWaitSeconds = 0;
 
     this.watchdogTimer = window.setInterval(() => {
       if (this.destroyed) return;
@@ -410,6 +457,25 @@ class LiveEngine {
         const elapsed = (Date.now() - firstFrameStartAt) / 1000;
         const buf = v.buffered;
         const hasBuffer = buf.length > 0 && buf.end(buf.length - 1) > buf.start(buf.length - 1);
+
+        // ★ 新增：manifest 后 20s 连 fragLoading 都没发起 → 源无响应，快失败
+        //   注意条件是 fragLoadingStarted === 0，不是 fragLoadedCount === 0
+        //   只要 hls.js 发起了分片请求，哪怕没 load 完，说明源是活的，走原有 60s 宽容
+        const sinceManifest = this.hlsManifestAt ? (Date.now() - this.hlsManifestAt) / 1000 : 0;
+        if (sinceManifest >= HLS_NO_FRAG_START_SECONDS && v.readyState === 0 && !hasBuffer && this.fragLoadingStarted === 0) {
+          tsDiag('hls.watchdog.noFragStart', {
+            sinceManifest: Math.round(sinceManifest),
+            fragLoadingStarted: this.fragLoadingStarted,
+            fragLoadedCount: this.fragLoadedCount,
+            readyState: v.readyState,
+            buffered: bufferSnapshot(v),
+          });
+          this.cb.onVideoError('该线路无响应，尝试重连…');
+          this.scheduleRetry();
+          firstFrameStartAt = Date.now();
+          stuckNotified = false;
+          return;
+        }
 
         // ★ 30s：有 metadata 但仍无 buffer → 提示加载缓慢，不中断
         if (elapsed >= HLS_APPEND_STUCK_SECONDS && v.readyState >= 1 && !hasBuffer && !stuckNotified) {
@@ -463,7 +529,6 @@ class LiveEngine {
 
         if (atEdge) {
           edgeWaitSeconds += 1;
-          // 贴边等待：5s 片正常 1~2s 到，超过 8s 才算真卡
           if (edgeWaitSeconds >= HLS_EDGE_WAIT_SECONDS) {
             tsDiag('hls.watchdog.edgeStuck8s', {
               currentTime: +v.currentTime.toFixed(2),
@@ -474,7 +539,7 @@ class LiveEngine {
             this.stuckSeconds = 0;
             this.scheduleRetry();
           }
-          return;   // ★ 贴边时不计入 midstream stuck
+          return;
         } else {
           edgeWaitSeconds = 0;
         }
@@ -812,6 +877,10 @@ class LiveEngine {
     this.firstCanPlaySeen = false;
     this.hlsHasPlayedOnce = false;
     this.lastBenignDiagAt = 0;
+    this.fragParsingErrors = 0;
+    this.fragLoadingStarted = 0;
+    this.fragLoadedCount = 0;
+    this.hlsManifestAt = 0;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
