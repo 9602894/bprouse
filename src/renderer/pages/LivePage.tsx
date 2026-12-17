@@ -6,6 +6,14 @@
 //   · currentTime>0.1 即视为播放成功，即使 buffered 很小。
 //   · 非 fatal 的 fragParsingError/bufferSeekOverHole/bufferStalledError 全部忽略。
 //   · TS 分支保持上一版行为不变。
+// ★ 2026-12-17（HLS 分片边界洞优化版）：
+//   · 源端 5s 分片 + 160ms 片间洞是常态，hls.js 每片贴边 nudge 一次会视觉顿挫。
+//   · maxBufferLength 20→60，避免贴边；maxBufferHole 1.5→0.4（HLS 语义与 TS 相反，洞<0.4 走 nudge，>0.4 直接 seek）。
+//   · detectStallWithCurrentTimeMs 6000→3000，贴边 3s 就 nudge，无感。
+//   · 显式 liveSyncDurationCount=3，避免 currentTime 跳变追赶。
+//   · benign 错误（bufferStalledError/bufferSeekOverHole/bufferNudgeOnStall/fragParsingError）30s 节流打日志。
+//   · HLS 看门狗识别“贴边等待”：距 buffered.end <0.5s 时不计入 midstream stuck，连续 8s 贴边才 retry。
+//   · TS 分支保持上一版行为不变。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -182,14 +190,13 @@ const RETRY_INTERVAL_MS = 2000;
 const SLOW_SPEED_THRESHOLD = 150;
 const SLOW_SPEED_DURATION = 8;
 
-// ★ HLS 阈值（本版核心改动）
-//   1035_1 湖南卫视实测首帧 24s，20s appendStuck 误判。
-//   改为：30s 提示“加载缓慢”但不中断；45s 无 metadata 提示无法加载；60s 才 retry。
+// ★ HLS 阈值
 const HLS_FIRST_FRAME_GRACE_SECONDS = 60;
 const HLS_APPEND_STUCK_SECONDS = 30;
 const HLS_NO_METADATA_SECONDS = 45;
 const HLS_MIDSTREAM_STUCK_SECONDS = 30;
 const HLS_RETRY_INTERVAL_MS = 6000;
+const HLS_EDGE_WAIT_SECONDS = 8;   // ★ 新增：贴边等待超过 8s 才 retry
 
 class LiveEngine {
   private video: HTMLVideoElement;
@@ -225,6 +232,7 @@ class LiveEngine {
   private slowSpeedSeconds = 0;
   private badSegmentMarked = false;
   private lastRateLogged = 1;
+  private lastBenignDiagAt = 0;   // ★ 新增：benign 错误日志节流
 
   private boundVideoListeners: Array<[string, EventListener]> = [];
 
@@ -281,7 +289,7 @@ class LiveEngine {
     this.safePlay();
   }
 
-  // ---------- HLS：交给 hls.js 自己恢复 + 慢启动宽容 ----------
+  // ---------- HLS：分片边界洞优化 ----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
@@ -291,26 +299,37 @@ class LiveEngine {
       enableWorker: true,
       lowLatencyMode: false,
       backBufferLength: 30,
-      maxBufferLength: 20,
 
-      // ★ 放宽 stall/gap 判定
-      detectStallWithCurrentTimeMs: 6000,   // 4000 → 6000
-      highBufferWatchdogPeriod: 8,
-      maxBufferHole: 1.5,                    // 1.0 → 1.5，源端洞 400~600ms，1.0 卡边界
-      nudgeOffset: 0.3,
-      nudgeMaxRetry: 8,
+      // ★ 缓冲加大：给足余量，避免贴边
+      maxBufferLength: 60,            // 20 → 60
+      maxMaxBufferLength: 90,
+      maxBufferSize: 60 * 1000 * 1000,
 
-      // ★ 分片失败多给几次机会
+      // ★ 洞阈值必须 < 实际洞宽（0.16s），才能触发 nudge seek 而不是误判
+      //   hls.js 语义：gap <= maxBufferHole 走 nudge；gap > maxBufferHole 直接 seek
+      //   源端 5s 分片 + 160ms 洞，0.4 让 0.16s 走 nudge（正确），1s 真洞走 seek
+      maxBufferHole: 0.4,             // 1.5 → 0.4（HLS 与 TS 语义相反，不可共用）
+      nudgeOffset: 0.2,               // 0.3 → 0.2
+      nudgeMaxRetry: 12,              // 8 → 12
+
+      // ★ 缩短 stall 检测，贴边 3s 就 nudge，无感
+      detectStallWithCurrentTimeMs: 3000,  // 6000 → 3000
+      highBufferWatchdogPeriod: 4,         // 8 → 4
+
+      // ★ live 同步：固定延迟 3 片 = 15s，避免 currentTime 跳变追赶
+      liveSyncDurationCount: 3,
+      liveMaxLatencyDurationCount: 6,
+      liveDurationInfinity: true,
+
+      // ★ 分片重试保持宽容
       fragLoadingMaxRetry: 8,
       fragLoadingRetryDelay: 1500,
       fragLoadingTimeOut: 40000,
-
       manifestLoadingTimeOut: 20000,
       manifestLoadingMaxRetry: 8,
       manifestLoadingRetryDelay: 500,
       levelLoadingTimeOut: 20000,
-
-      appendErrorMaxRetry: 10,
+      appendErrorMaxRetry: 12,        // 10 → 12
 
       xhrSetup: (xhr: XMLHttpRequest) => { xhr.withCredentials = false; },
     });
@@ -325,8 +344,26 @@ class LiveEngine {
     });
 
     hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
+      const details = String(data?.details || '');
+
+      // ★ 源端 5s 分片 + 160ms 洞的常态错误，不打日志不处理
+      const BENIGN = new Set([
+        'bufferStalledError',
+        'bufferSeekOverHole',
+        'bufferNudgeOnStall',
+        'fragParsingError',
+      ]);
+      if (!data?.fatal && BENIGN.has(details)) {
+        const now = Date.now();
+        if (now - this.lastBenignDiagAt > 30000) {
+          this.lastBenignDiagAt = now;
+          tsDiag('hls.error.benign', { details, reason: data?.reason });
+        }
+        return;
+      }
+
       tsDiag('hls.error', {
-        fatal: data?.fatal, type: data?.type, details: data?.details,
+        fatal: data?.fatal, type: data?.type, details,
         reason: data?.reason, url: data?.url ? redactUrl(data.url) : undefined,
       });
       if (this.destroyed) return;
@@ -350,7 +387,7 @@ class LiveEngine {
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
-  // ---------- HLS 看门狗：慢启动宽容 ----------
+  // ---------- HLS 看门狗：慢启动宽容 + 贴边识别 ----------
   private startHlsWatchdog() {
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
     const v = this.video;
@@ -360,6 +397,7 @@ class LiveEngine {
     this.hlsHasPlayedOnce = false;
     let firstFrameStartAt = Date.now();
     let stuckNotified = false;
+    let edgeWaitSeconds = 0;   // ★ 贴边等待计数
 
     this.watchdogTimer = window.setInterval(() => {
       if (this.destroyed) return;
@@ -374,7 +412,6 @@ class LiveEngine {
         const hasBuffer = buf.length > 0 && buf.end(buf.length - 1) > buf.start(buf.length - 1);
 
         // ★ 30s：有 metadata 但仍无 buffer → 提示加载缓慢，不中断
-        //   1035_1 实测 24s 才 append 成功，30s 阈值不误杀
         if (elapsed >= HLS_APPEND_STUCK_SECONDS && v.readyState >= 1 && !hasBuffer && !stuckNotified) {
           stuckNotified = true;
           tsDiag('hls.watchdog.appendStuck', {
@@ -384,7 +421,6 @@ class LiveEngine {
             buffered: bufferSnapshot(v),
           });
           this.cb.onVideoError('该线路加载缓慢，请稍候或切换其他线路');
-          // 不 return，继续等；60s 仍未出首帧才 retry
         }
 
         // ★ 45s：连 loadedmetadata 都没有 → 源端/init 段问题
@@ -409,11 +445,40 @@ class LiveEngine {
         return;
       }
 
-      // ★ 播放过之后：currentTime 30s 不动才 retry
-      if (v.paused) { this.stuckSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
+      // ★ 播放过之后
+      if (v.paused) { this.stuckSeconds = 0; edgeWaitSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
+
+      // ★ 识别“贴边等待下一片”：距 buffered.end < 0.5s 视为贴边
+      let atEdge = false;
+      try {
+        const b = v.buffered;
+        if (b.length) {
+          const end = b.end(b.length - 1);
+          atEdge = (end - v.currentTime) < 0.5;
+        }
+      } catch { /* ignore */ }
 
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
         this.stuckSeconds += 1;
+
+        if (atEdge) {
+          edgeWaitSeconds += 1;
+          // 贴边等待：5s 片正常 1~2s 到，超过 8s 才算真卡
+          if (edgeWaitSeconds >= HLS_EDGE_WAIT_SECONDS) {
+            tsDiag('hls.watchdog.edgeStuck8s', {
+              currentTime: +v.currentTime.toFixed(2),
+              edgeWaitSeconds,
+              buffered: bufferSnapshot(v),
+            });
+            edgeWaitSeconds = 0;
+            this.stuckSeconds = 0;
+            this.scheduleRetry();
+          }
+          return;   // ★ 贴边时不计入 midstream stuck
+        } else {
+          edgeWaitSeconds = 0;
+        }
+
         if (this.stuckSeconds === 10) {
           tsDiag('hls.watchdog.suspect10s', {
             readyState: v.readyState,
@@ -432,6 +497,7 @@ class LiveEngine {
         }
       } else {
         this.stuckSeconds = 0;
+        edgeWaitSeconds = 0;
         this.lastWatchdogTime = v.currentTime;
       }
     }, 1000);
@@ -745,6 +811,7 @@ class LiveEngine {
     this.slowSpeedSeconds = 0;
     this.firstCanPlaySeen = false;
     this.hlsHasPlayedOnce = false;
+    this.lastBenignDiagAt = 0;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
