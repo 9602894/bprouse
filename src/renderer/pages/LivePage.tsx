@@ -1,32 +1,15 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-14（HLS 慢启动宽容版）：
-//   · 1035_1 湖南卫视实测首帧 24s，20s appendStuck 误判。改为 30s 提示“加载缓慢”但不中断，60s 才 retry。
-//   · maxBufferHole 1.0→1.5，源端分片边界 400~600ms 空洞不再频繁 nudging。
-//   · detectStallWithCurrentTimeMs 4000→6000，nudging 后短暂 stall 不再频繁报。
-//   · currentTime>0.1 即视为播放成功，即使 buffered 很小。
-//   · 非 fatal 的 fragParsingError/bufferSeekOverHole/bufferStalledError 全部忽略。
-//   · TS 分支保持上一版行为不变。
-// ★ 2026-12-17（HLS 分片边界洞优化版）：
-//   · 源端 5s 分片 + 160ms 片间洞是常态，hls.js 每片贴边 nudge 一次会视觉顿挫。
-//   · maxBufferLength 20→60，避免贴边；maxBufferHole 1.5→0.4（HLS 语义与 TS 相反，洞<0.4 走 nudge，>0.4 直接 seek）。
-//   · detectStallWithCurrentTimeMs 6000→3000，贴边 3s 就 nudge，无感。
-//   · 显式 liveSyncDurationCount=3，避免 currentTime 跳变追赶。
-//   · benign 错误（bufferStalledError/bufferSeekOverHole/bufferNudgeOnStall/fragParsingError）30s 节流打日志。
-//   · HLS 看门狗识别“贴边等待”：距 buffered.end <0.5s 时不计入 midstream stuck，连续 8s 贴边才 retry。
-//   · TS 分支保持上一版行为不变。
-// ★ 2026-12-17（酷9 兼容版）：
-//   · 酷9能播的源 hls.js 不应快失败：fragParsingError 交给 hls.js 自己跳片，连续 5 次才 retry。
-//   · liveSyncDurationCount 3→5、liveMaxLatencyDurationCount 6→10，给分片生成延迟留余量。
-//   · maxBufferHole 0.4→0.25、nudgeOffset 0.2→0.15、nudgeMaxRetry 12→15、新增 skipBufferHolePadding=0.1。
-//   · 看门狗“真无响应”判定改用 fragLoadingStarted===0（不是 fragLoadedCount），20s 才快失败。
-//   · 显式 useNativeHLS:false，确保始终走 hls.js MSE 路径。
-//   · TS 分支保持上一版行为不变。
-// ★ 2026-12-17（首片超时快失败版）：
-//   · 实测 1002/1027/1043/1046/1049 都是 fragLoading 已发起但首片 hang，readyState 0/1 buffered[] 持续 8s+。
-//   · 新增 HLS_FIRST_FRAG_TIMEOUT_SECONDS=8：fragLoading 发起后 8s 仍无 fragLoaded、readyState<=1、无 buffer → retry。
-//   · fragLoadingTimeOut 40000→12000，hls.js 自己更快重试。
-//   · liveSyncDurationCount 5→3、liveMaxLatencyDurationCount 10→6（退回），避免首片选到刚切的边缘片。
-//   · 保留酷9兼容版的 fragParsingError 5 次才 retry、fragLoadingStarted===0 的 20s 快失败。
+// ★ 2026-12-14（HLS 慢启动宽容版）
+// ★ 2026-12-17（HLS 分片边界洞优化版）
+// ★ 2026-12-17（酷9 兼容版）
+// ★ 2026-12-17（首片超时快失败版）
+// ★ 2026-12-17（HLS 源自适应版）：
+//   · 实测源首片时长差异巨大：1012 约 2s、1035 约 5s、1049 约 6s、1002 约 7s、1029 约 9s。
+//   · 固定 8s 首片超时会误杀 1002(7.1s)/1049(6.0s)，固定 60s 又太慢。
+//   · 新增 HlsSourceProfile：按 host+playlist 路径记忆该源的首片典型时长，自适应阈值。
+//   · 首片超时阈值 = clamp(typicalFirstFragMs * 3, 8s, 25s)，无样本默认 25s；连续失败 failCount 再放宽，上限 30s。
+//   · fragLoaded 成功即记录样本并 failCount=0；fragParsingError 算 load 成功（源是活的），交给 hls.js 跳片。
+//   · 修复 restartCurrent 后 fragLoadingFirstAt 计时错乱（1029 的 sinceFragLoadingMs:-1）。
 //   · TS 分支保持上一版行为不变。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
@@ -102,6 +85,73 @@ function tsFamilyKey(url: string): string | null {
     const m = String(url).match(/^(.*\/)\d+\.ts(?:\?|#|$)/i);
     return m ? `${m[1]}#.ts` : null;
   }
+}
+
+// ============================================================================
+// ===== HLS 源自适应 Profile =====
+// ============================================================================
+interface HlsSourceProfile {
+  typicalFirstFragMs: number;   // 首片加载中位时长（EMA）
+  samples: number;              // 样本数
+  failCount: number;            // 连续失败次数
+}
+const hlsProfiles = new Map<string, HlsSourceProfile>();
+
+function hlsProfileKey(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return url;
+  }
+}
+
+function getHlsProfile(url: string): HlsSourceProfile {
+  const key = hlsProfileKey(url);
+  let p = hlsProfiles.get(key);
+  if (!p) {
+    p = { typicalFirstFragMs: 0, samples: 0, failCount: 0 };
+    hlsProfiles.set(key, p);
+  }
+  return p;
+}
+
+function recordHlsFirstFrag(url: string, ms: number): void {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  const p = getHlsProfile(url);
+  if (p.samples === 0) {
+    p.typicalFirstFragMs = ms;
+  } else {
+    // EMA，alpha=0.3，避免单次异常拉偏
+    p.typicalFirstFragMs = p.typicalFirstFragMs * 0.7 + ms * 0.3;
+  }
+  p.samples += 1;
+  p.failCount = 0;
+  tsDiag('hls.profile.record', {
+    key: hlsProfileKey(url),
+    ms: Math.round(ms),
+    typical: Math.round(p.typicalFirstFragMs),
+    samples: p.samples,
+  });
+}
+
+function recordHlsFailure(url: string): void {
+  const p = getHlsProfile(url);
+  p.failCount += 1;
+  tsDiag('hls.profile.fail', {
+    key: hlsProfileKey(url),
+    failCount: p.failCount,
+    typical: Math.round(p.typicalFirstFragMs),
+    samples: p.samples,
+  });
+}
+
+function hlsFirstFragTimeoutMs(url: string): number {
+  const p = getHlsProfile(url);
+  const base = p.samples === 0 ? 25000 : p.typicalFirstFragMs * 3;
+  // 连续失败再放宽，上限 30s
+  const relaxed = base * (1 + Math.min(p.failCount, 3) * 0.5);
+  return Math.max(8000, Math.min(30000, Math.round(relaxed)));
 }
 
 // ---- 频道选择记忆 ----
@@ -211,9 +261,10 @@ const HLS_NO_METADATA_SECONDS = 45;
 const HLS_MIDSTREAM_STUCK_SECONDS = 30;
 const HLS_RETRY_INTERVAL_MS = 6000;
 const HLS_EDGE_WAIT_SECONDS = 8;
-const HLS_NO_FRAG_START_SECONDS = 20;     // manifest 后 20s 连 fragLoading 都没发起才快失败
-const HLS_FRAG_PARSE_ERR_RETRY = 5;       // fragParsingError 连续 5 次才 retry
-const HLS_FIRST_FRAG_TIMEOUT_SECONDS = 8; // ★ 新增：fragLoading 发起后 8s 仍无 fragLoaded 且 readyState<=1 → 快失败
+const HLS_NO_FRAG_START_SECONDS = 20;
+const HLS_FRAG_PARSE_ERR_RETRY = 5;
+const HLS_FIRST_FRAG_TIMEOUT_MIN_MS = 8000;
+const HLS_FIRST_FRAG_TIMEOUT_MAX_MS = 30000;
 
 class LiveEngine {
   private video: HTMLVideoElement;
@@ -254,7 +305,8 @@ class LiveEngine {
   private fragLoadingStarted = 0;
   private fragLoadedCount = 0;
   private hlsManifestAt = 0;
-  private fragLoadingFirstAt = 0;    // ★ 新增：首次 fragLoading 时间戳
+  private fragLoadingFirstAt = 0;
+  private firstFragLoadedRecorded = false;   // ★ 本次加载是否已记录首片样本
 
   private boundVideoListeners: Array<[string, EventListener]> = [];
 
@@ -311,11 +363,11 @@ class LiveEngine {
     this.safePlay();
   }
 
-  // ---------- HLS：首片超时快失败 ----------
+  // ---------- HLS：源自适应 ----------
   private playHls(sourceUrl: string) {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
-    tsDiag('hls.create', { sourceUrl: redactUrl(sourceUrl) });
+    tsDiag('hls.create', { sourceUrl: redactUrl(sourceUrl), profile: getHlsProfile(sourceUrl) });
 
     const hls = new Hls({
       enableWorker: true,
@@ -323,30 +375,25 @@ class LiveEngine {
       useNativeHLS: false,
       backBufferLength: 30,
 
-      // 缓冲加大，避免贴边
       maxBufferLength: 60,
       maxMaxBufferLength: 90,
       maxBufferSize: 60 * 1000 * 1000,
 
-      // 洞阈值：洞 < maxBufferHole 走 nudge，> maxBufferHole 直接 seek
       maxBufferHole: 0.25,
       nudgeOffset: 0.15,
       nudgeMaxRetry: 15,
       skipBufferHolePadding: 0.1,
 
-      // 贴边 3s 就 nudge
       detectStallWithCurrentTimeMs: 3000,
       highBufferWatchdogPeriod: 4,
 
-      // live 同步：退回 3 片 = 15s 延迟，避免首片选到刚切的边缘片
       liveSyncDurationCount: 3,
       liveMaxLatencyDurationCount: 6,
       liveDurationInfinity: true,
 
-      // 分片重试：首片超时缩短到 12s，让 hls.js 自己更快重试
       fragLoadingMaxRetry: 8,
       fragLoadingRetryDelay: 1500,
-      fragLoadingTimeOut: 12000,        // 40000 → 12000
+      fragLoadingTimeOut: 12000,
       manifestLoadingTimeOut: 20000,
       manifestLoadingMaxRetry: 8,
       manifestLoadingRetryDelay: 500,
@@ -366,22 +413,25 @@ class LiveEngine {
       this.safePlay();
     });
 
-    // fragLoading 发起计数 + 首次时间戳
     hls.on(Hls.Events.FRAG_LOADING, () => {
       this.fragLoadingStarted += 1;
       if (this.fragLoadingStarted === 1) {
+        // 首次 fragLoading 才记时间；restart 后 fragLoadingStarted 已经 >0 不会覆盖
         this.fragLoadingFirstAt = Date.now();
         tsDiag('hls.fragLoading.first', { sinceManifestMs: this.hlsManifestAt ? Date.now() - this.hlsManifestAt : -1 });
       }
     });
 
-    // fragLoaded 成功计数 + 重置 fragParsingError
     hls.on(Hls.Events.FRAG_LOADED, () => {
       this.fragLoadedCount += 1;
       if (this.fragLoadedCount === 1) {
-        tsDiag('hls.fragLoaded.first', {
-          sinceFragLoadingMs: this.fragLoadingFirstAt ? Date.now() - this.fragLoadingFirstAt : -1,
-        });
+        const sinceFrag = this.fragLoadingFirstAt ? Date.now() - this.fragLoadingFirstAt : 0;
+        tsDiag('hls.fragLoaded.first', { sinceFragLoadingMs: sinceFrag });
+        // ★ 记录该源首片典型时长，自适应阈值
+        if (sinceFrag > 0 && !this.firstFragLoadedRecorded) {
+          this.firstFragLoadedRecorded = true;
+          recordHlsFirstFrag(this.currentUrl, sinceFrag);
+        }
       }
       if (this.fragParsingErrors > 0) {
         tsDiag('hls.fragParsingError.recovered', { totalLoaded: this.fragLoadedCount });
@@ -392,7 +442,6 @@ class LiveEngine {
     hls.on(Hls.Events.ERROR, (_evt: unknown, data: any) => {
       const details = String(data?.details || '');
 
-      // fragParsingError：交给 hls.js 自己跳片，连续 5 次才 retry
       if (details === 'fragParsingError') {
         this.fragParsingErrors += 1;
         tsDiag('hls.fragParsingError', {
@@ -402,6 +451,7 @@ class LiveEngine {
         });
         if (this.fragParsingErrors >= HLS_FRAG_PARSE_ERR_RETRY && !this.destroyed) {
           tsDiag('hls.source.noMedia.persistent', { count: this.fragParsingErrors });
+          recordHlsFailure(this.currentUrl);
           this.cb.onVideoError('该线路分片异常，尝试重连…');
           this.scheduleRetry();
         }
@@ -447,7 +497,7 @@ class LiveEngine {
     if (this.hls) { try { this.hls.destroy(); } catch { /* ignore */ } this.hls = null; }
   }
 
-  // ---------- HLS 看门狗：慢启动宽容 + 贴边识别 + 首片超时快失败 ----------
+  // ---------- HLS 看门狗：自适应首片超时 ----------
   private startHlsWatchdog() {
     if (this.watchdogTimer != null) { window.clearInterval(this.watchdogTimer); this.watchdogTimer = null; }
     const v = this.video;
@@ -470,30 +520,30 @@ class LiveEngine {
         const buf = v.buffered;
         const hasBuffer = buf.length > 0 && buf.end(buf.length - 1) > buf.start(buf.length - 1);
 
-        // ★ 新增：fragLoading 发起后 8s 仍无 fragLoaded、readyState<=1、无 buffer → 快失败
-        //   条件 fragLoadedCount === 0：只要有任何分片 load 成功过就不走这条
-        //   对应 1002/1027/1043/1046/1049 这种首片 hang
+        // ★ 自适应首片超时：按该源历史首片时长动态计算
         const sinceFragStart = this.fragLoadingFirstAt ? (Date.now() - this.fragLoadingFirstAt) / 1000 : 0;
-        if (sinceFragStart >= HLS_FIRST_FRAG_TIMEOUT_SECONDS
+        const adaptiveTimeoutMs = hlsFirstFragTimeoutMs(this.currentUrl);
+        if (sinceFragStart * 1000 >= adaptiveTimeoutMs
           && v.readyState <= 1
           && !hasBuffer
           && this.fragLoadedCount === 0) {
           tsDiag('hls.watchdog.firstFragTimeout', {
             sinceFragStart: Math.round(sinceFragStart),
+            adaptiveTimeoutMs,
             fragLoadingStarted: this.fragLoadingStarted,
             fragLoadedCount: this.fragLoadedCount,
             readyState: v.readyState,
             buffered: bufferSnapshot(v),
           });
+          recordHlsFailure(this.currentUrl);
           this.cb.onVideoError('首片加载超时，尝试重连…');
           this.scheduleRetry();
           firstFrameStartAt = Date.now();
-          this.fragLoadingFirstAt = 0;   // 重置，等下次 fragLoading 重新计时
+          this.fragLoadingFirstAt = Date.now();   // ★ 重连后从当前时刻重新计时
           stuckNotified = false;
           return;
         }
 
-        // manifest 后 20s 连 fragLoading 都没发起 → 源无响应
         const sinceManifest = this.hlsManifestAt ? (Date.now() - this.hlsManifestAt) / 1000 : 0;
         if (sinceManifest >= HLS_NO_FRAG_START_SECONDS && v.readyState === 0 && !hasBuffer && this.fragLoadingStarted === 0) {
           tsDiag('hls.watchdog.noFragStart', {
@@ -503,6 +553,7 @@ class LiveEngine {
             readyState: v.readyState,
             buffered: bufferSnapshot(v),
           });
+          recordHlsFailure(this.currentUrl);
           this.cb.onVideoError('该线路无响应，尝试重连…');
           this.scheduleRetry();
           firstFrameStartAt = Date.now();
@@ -510,7 +561,6 @@ class LiveEngine {
           return;
         }
 
-        // 30s：有 metadata 但仍无 buffer → 提示加载缓慢，不中断
         if (elapsed >= HLS_APPEND_STUCK_SECONDS && v.readyState >= 1 && !hasBuffer && !stuckNotified) {
           stuckNotified = true;
           tsDiag('hls.watchdog.appendStuck', {
@@ -522,14 +572,12 @@ class LiveEngine {
           this.cb.onVideoError('该线路加载缓慢，请稍候或切换其他线路');
         }
 
-        // 45s：连 loadedmetadata 都没有
         if (elapsed >= HLS_NO_METADATA_SECONDS && v.readyState === 0 && !stuckNotified) {
           stuckNotified = true;
           tsDiag('hls.watchdog.noMetadata', { elapsed: Math.round(elapsed) });
           this.cb.onVideoError('该线路无法加载，建议切换其他线路');
         }
 
-        // 60s：仍无首帧 → retry
         if (elapsed >= HLS_FIRST_FRAME_GRACE_SECONDS) {
           tsDiag('hls.watchdog.firstFrameTimeout', {
             elapsed: Math.round(elapsed),
@@ -537,6 +585,7 @@ class LiveEngine {
             currentTime: +v.currentTime.toFixed(2),
             buffered: bufferSnapshot(v),
           });
+          recordHlsFailure(this.currentUrl);
           this.scheduleRetry();
           firstFrameStartAt = Date.now();
           stuckNotified = false;
@@ -544,7 +593,6 @@ class LiveEngine {
         return;
       }
 
-      // 播放过之后
       if (v.paused) { this.stuckSeconds = 0; edgeWaitSeconds = 0; this.lastWatchdogTime = v.currentTime; return; }
 
       let atEdge = false;
@@ -600,7 +648,7 @@ class LiveEngine {
     }, 1000);
   }
 
-  // ---------- TS ----------
+  // ---------- TS（原样不动）----------
   private async playMpegts(type: 'flv' | 'mpegts', sourceUrl: string, mode: PlaybackMode) {
     this.destroyMpegts();
     this.firstCanPlaySeen = false;
@@ -848,6 +896,11 @@ class LiveEngine {
     if (this.destroyed || this.currentMode !== 'live') return;
     const url = this.currentUrl;
     const kind = this.currentKind;
+    // ★ 重连前重置首片计时，避免 sinceFragLoadingMs:-1
+    this.fragLoadingFirstAt = Date.now();
+    this.fragLoadedCount = 0;
+    this.fragLoadingStarted = 0;
+    this.firstFragLoadedRecorded = false;
     if (kind === 'hls' && this.hls) {
       try { this.hls.stopLoad(); this.hls.loadSource(url); this.hls.startLoad(); return; } catch { /* fallthrough */ }
     }
@@ -914,6 +967,7 @@ class LiveEngine {
     this.fragLoadedCount = 0;
     this.hlsManifestAt = 0;
     this.fragLoadingFirstAt = 0;
+    this.firstFragLoadedRecorded = false;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
