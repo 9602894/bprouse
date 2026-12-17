@@ -1,11 +1,10 @@
 // src/renderer/pages/LivePage.tsx
-// ★ 2026-12-17（m3u8 参数探测 + 策略自适应版，酷9 兼容）
-//   · 新增 M3U8Probe：mount 后先 fetch manifest + 首片，解析 TARGETDURATION / EXTINF / DISCONTINUITY / MAP / 是否含媒体。
-//   · chooseHlsPolicy 按探测结果分 4 档策略：no-media / gap-prone / slow-first / normal。
-//   · 策略决定 hls.js 参数、看门狗首片超时、startPosition、坏片升级阈值。
-//   · 探测结果缓存到 hlsPolicies（按 origin+pathname），切回同源不重复探测。
-//   · 探测失败（网络错/超时）回退到 old default 策略，不阻塞播放。
-//   · 保留上一版：fragParsingError 不立刻重连、锚点清 0、restart 完整重建。
+// ★ 2026-12-17（m3u8 探测并行 + 记忆 + 卡顿再探测版，酷9 兼容）
+//   · 并行：playHls 立刻启动（用缓存策略或 normal 默认），后台 probeM3U8 不阻塞起播。
+//   · 记忆：探测结果 + 策略按 origin+pathname 持久化到 localStorage，下次直接复用。
+//   · 卡顿再探测：看门狗判定持续卡顿 → 强制重探测（忽略缓存）→ 新策略 restartCurrent。
+//   · 防抖：同源两次强制探测间隔 ≥60s；探测中不重复触发；探测失败保持原策略。
+//   · 保留：fragParsingError 不立刻重连、锚点清 0、restart 完整重建、TS 分支不变。
 import { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
 import { client } from '../api/client';
@@ -115,12 +114,17 @@ interface HlsPolicy {
   liveSyncDurationCount: number;
   liveMaxLatencyDurationCount: number;
   startPosition: number;         // -1 = 默认
-  firstFragTimeoutMs: number;    // 看门狗首片超时
-  fragParsingErrorLimit: number; // 坏片升级阈值
+  firstFragTimeoutMs: number;
+  fragParsingErrorLimit: number;
   enableLowLatency: boolean;
 }
 
-const hlsPolicyCache = new Map<string, { probe: M3U8ProbeResult; policy: HlsPolicy }>();
+// ---- 内存缓存 + localStorage 持久化 ----
+const POLICY_MEM_KEY = 'winbox-hls-policy-v1';
+const POLICY_MEM_MAX_ENTRIES = 200;
+interface PolicyCacheEntry { probe: M3U8ProbeResult; policy: HlsPolicy; savedAt: number }
+const policyMem = new Map<string, PolicyCacheEntry>();
+let policyMemLoaded = false;
 
 function hlsPolicyKey(url: string): string {
   try {
@@ -131,6 +135,48 @@ function hlsPolicyKey(url: string): string {
   }
 }
 
+function loadPolicyMem(): void {
+  if (policyMemLoaded) return;
+  policyMemLoaded = true;
+  try {
+    const raw = localStorage.getItem(POLICY_MEM_KEY);
+    if (!raw) return;
+    const obj = JSON.parse(raw) as Record<string, PolicyCacheEntry>;
+    for (const [k, v] of Object.entries(obj)) {
+      if (v && v.policy && v.probe) policyMem.set(k, v);
+    }
+    tsDiag('m3u8.policy.mem.loaded', { count: policyMem.size });
+  } catch (e) {
+    tsDiag('m3u8.policy.mem.load.fail', e);
+  }
+}
+
+function savePolicyMem(): void {
+  try {
+    // 超过上限时裁掉最旧的
+    if (policyMem.size > POLICY_MEM_MAX_ENTRIES) {
+      const arr = [...policyMem.entries()].sort((a, b) => a[1].savedAt - b[1].savedAt);
+      const drop = policyMem.size - POLICY_MEM_MAX_ENTRIES;
+      for (let i = 0; i < drop; i++) policyMem.delete(arr[i][0]);
+    }
+    const obj: Record<string, PolicyCacheEntry> = {};
+    for (const [k, v] of policyMem.entries()) obj[k] = v;
+    localStorage.setItem(POLICY_MEM_KEY, JSON.stringify(obj));
+  } catch { /* ignore quota */ }
+}
+
+function getPolicyFromMem(url: string): PolicyCacheEntry | null {
+  loadPolicyMem();
+  return policyMem.get(hlsPolicyKey(url)) ?? null;
+}
+
+function setPolicyMem(url: string, entry: PolicyCacheEntry): void {
+  loadPolicyMem();
+  policyMem.set(hlsPolicyKey(url), entry);
+  savePolicyMem();
+}
+
+// ---- 探测实现 ----
 function fetchWithTimeout(url: string, ms: number): Promise<Response> {
   const ctrl = new AbortController();
   const t = window.setTimeout(() => ctrl.abort(), ms);
@@ -188,13 +234,11 @@ function parseManifest(text: string): {
 
 function looksLikeMedia(buff: ArrayBuffer): boolean {
   const u8 = new Uint8Array(buff.slice(0, 4096));
-  // TS sync byte 0x47 且间隔 188（粗判）
   let tsCount = 0;
   for (let i = 0; i < u8.length; i++) {
     if (u8[i] === 0x47 && (i + 188 < u8.length ? u8[i + 188] === 0x47 : true)) tsCount++;
   }
   if (tsCount >= 2) return true;
-  // fMP4: 'ftyp' box 在开头 0..12
   for (let i = 0; i + 4 <= Math.min(u8.length, 64); i += 4) {
     if (u8[i] === 0x66 && u8[i + 1] === 0x74 && u8[i + 2] === 0x79 && u8[i + 3] === 0x70) return true;
   }
@@ -230,7 +274,6 @@ async function probeM3U8(url: string, timeoutMs = 8000): Promise<M3U8ProbeResult
   base.hasByteRange = p.hasByteRange;
   base.codecHint = p.codecHint;
 
-  // 探测首片（取窗口内第一个分片，相对 URL 解析）
   const firstSegRel = p.segUrls[0];
   if (!firstSegRel) { base.reason = 'no seg in manifest'; base.ok = true; return base; }
 
@@ -259,7 +302,6 @@ function chooseHlsPolicy(probe: M3U8ProbeResult): HlsPolicy {
   const targetDur = probe.targetDuration || 0;
   const slow = probe.firstFragMs > 6000 || targetDur >= 6;
 
-  // 段时长方差：有 ≤1s 或 ≥2×target 的段 → gap-prone
   let gapProne = probe.hasDiscontinuity || probe.hasByteRange;
   if (!gapProne && probe.segDurations.length >= 2 && targetDur > 0) {
     const minD = Math.min(...probe.segDurations);
@@ -293,7 +335,7 @@ function chooseHlsPolicy(probe: M3U8ProbeResult): HlsPolicy {
       ...base, name: 'no-media',
       fragLoadingTimeOut: 12000, fragLoadingMaxRetry: 4, fragLoadingRetryDelay: 800,
       fragParsingErrorLimit: 3,
-      startPosition: 1,                       // 跳过坏的首片
+      startPosition: 1,
       firstFragTimeoutMs: 16000,
       maxBufferHole: 0.6, nudgeMaxRetry: 22, nudgeOffset: 0.2, skipBufferHolePadding: 0.18,
     };
@@ -321,28 +363,12 @@ function chooseHlsPolicy(probe: M3U8ProbeResult): HlsPolicy {
   return base;
 }
 
-async function getM3U8Policy(url: string): Promise<{ probe: M3U8ProbeResult; policy: HlsPolicy }> {
-  const key = hlsPolicyKey(url);
-  const hit = hlsPolicyCache.get(key);
-  if (hit) {
-    tsDiag('m3u8.policy.reuse', { key, policy: hit.policy.name, probe: { targetDuration: hit.probe.targetDuration, firstFragMs: hit.probe.firstFragMs, fragHasMedia: hit.probe.fragHasMedia, hasDiscontinuity: hit.probe.hasDiscontinuity } });
-    return hit;
-  }
-  tsDiag('m3u8.probe.start', { key });
-  const probe = await probeM3U8(url);
-  const policy = chooseHlsPolicy(probe);
-  hlsPolicyCache.set(key, { probe, policy });
-  tsDiag('m3u8.probe.result', {
-    key, ok: probe.ok, reason: probe.reason,
-    manifestMs: probe.manifestMs, firstFragMs: probe.firstFragMs,
-    targetDuration: probe.targetDuration, segCount: probe.segCount,
-    segDurations: probe.segDurations.slice(0, 8),
-    isLive: probe.isLive, hasDiscontinuity: probe.hasDiscontinuity,
-    hasMap: probe.hasMap, hasByteRange: probe.hasByteRange,
-    fragHasMedia: probe.fragHasMedia, codecHint: probe.codecHint,
-    policy: policy.name,
+function defaultPolicy(): HlsPolicy {
+  return chooseHlsPolicy({
+    ok: false, manifestMs: 0, firstFragMs: 0, targetDuration: 0, segDurations: [],
+    segCount: 0, isLive: true, hasDiscontinuity: false, hasMap: false, hasByteRange: false,
+    fragHasMedia: true, codecHint: '', reason: 'default',
   });
-  return { probe, policy };
 }
 
 // ============================================================================
@@ -480,7 +506,7 @@ const RETRY_INTERVAL_MS = 2000;
 const SLOW_SPEED_THRESHOLD = 150;
 const SLOW_SPEED_DURATION = 8;
 
-// HLS 阈值（部分被 Policy 覆盖）
+// HLS 阈值
 const HLS_FIRST_FRAME_GRACE_SECONDS = 60;
 const HLS_APPEND_STUCK_SECONDS = 30;
 const HLS_NO_METADATA_SECONDS = 45;
@@ -489,6 +515,11 @@ const HLS_RETRY_INTERVAL_MS = 6000;
 const HLS_EDGE_WAIT_SECONDS = 10;
 const HLS_NO_FRAG_START_SECONDS = 25;
 const HLS_FRAG_PARSE_ERR_WINDOW_MS = 25000;
+
+// ★ 卡顿触发再探测
+const HLS_REPROBE_MIN_INTERVAL_MS = 60000;   // 同源两次强制探测间隔 ≥60s
+const HLS_REPROBE_STUCK_TRIGGER = 15;        // 看门狗 stuckSeconds ≥15 触发一次再探测
+const HLS_REPROBE_FRAG_ERR_TRIGGER = 4;      // 坏片计数 ≥4 触发一次再探测
 
 class LiveEngine {
   private video: HTMLVideoElement;
@@ -534,6 +565,11 @@ class LiveEngine {
   private firstFragLoadedRecorded = false;
   private lastGoodFragAt = 0;
 
+  // ★ 再探测状态
+  private reprobeInFlight = false;
+  private lastReprobeAt = 0;
+  private pendingReprobeRestart = false;
+
   private boundVideoListeners: Array<[string, EventListener]> = [];
 
   constructor(video: HTMLVideoElement, cb: EngineCallbacks) {
@@ -564,34 +600,119 @@ class LiveEngine {
     this.cb.onModeDetected?.(detected.mode, detected.reason);
 
     if (detected.kind === 'hls') {
-      // ★ 先探测 m3u8 参数，再按策略播放
-      await this.prepareHlsPolicy(url);
-      if (this.destroyed) return;
-      this.playHls(url);
+      this.startHlsWithCacheOrDefault(url);
     }
     else if (detected.kind === 'flv') void this.playMpegts('flv', url, detected.mode);
     else if (detected.kind === 'ts') void this.playMpegts('mpegts', url, detected.mode);
     else if (detected.kind === 'native') this.playNative(url);
     else {
-      await this.prepareHlsPolicy(url);
-      if (this.destroyed) return;
-      this.playHls(url);
+      this.startHlsWithCacheOrDefault(url);
     }
   }
 
-  private async prepareHlsPolicy(url: string): Promise<void> {
-    try {
-      const { probe, policy } = await getM3U8Policy(url);
-      this.currentPolicy = policy;
-      this.cb.onModeDetected?.(this.currentMode, `hls:${policy.name}${probe.fragHasMedia ? '' : ':noMedia'}`);
-    } catch (e) {
-      tsDiag('m3u8.probe.throw', e);
-      this.currentPolicy = chooseHlsPolicy({
-        ok: false, manifestMs: 0, firstFragMs: 0, targetDuration: 0, segDurations: [],
-        segCount: 0, isLive: true, hasDiscontinuity: false, hasMap: false, hasByteRange: false,
-        fragHasMedia: true, codecHint: '', reason: 'probe throw',
+  // ★ 并行：先用缓存/默认策略立即起播，同时后台探测
+  private startHlsWithCacheOrDefault(url: string): void {
+    const cached = getPolicyFromMem(url);
+    if (cached) {
+      this.currentPolicy = cached.policy;
+      tsDiag('m3u8.policy.cache.hit', {
+        key: hlsPolicyKey(url),
+        policy: cached.policy.name,
+        savedAt: new Date(cached.savedAt).toISOString(),
+        probe: {
+          targetDuration: cached.probe.targetDuration,
+          firstFragMs: cached.probe.firstFragMs,
+          fragHasMedia: cached.probe.fragHasMedia,
+          hasDiscontinuity: cached.probe.hasDiscontinuity,
+        },
       });
+    } else {
+      this.currentPolicy = defaultPolicy();
+      tsDiag('m3u8.policy.default', { key: hlsPolicyKey(url), policy: this.currentPolicy.name });
     }
+
+    // 立即起播（不阻塞）
+    this.playHls(url);
+
+    // 后台探测；若探测结果与当前策略不一致，且当前没有起播/播放中，则用新策略重启
+    this.spawnProbe(url, /* force */ false);
+  }
+
+  private spawnProbe(url: string, force: boolean): void {
+    if (this.destroyed || this.reprobeInFlight) return;
+    const key = hlsPolicyKey(url);
+    const now = Date.now();
+    if (force && now - this.lastReprobeAt < HLS_REPROBE_MIN_INTERVAL_MS) {
+      tsDiag('m3u8.reprobe.throttled', { key, sinceLastMs: now - this.lastReprobeAt });
+      return;
+    }
+    this.reprobeInFlight = true;
+    if (force) this.lastReprobeAt = now;
+    tsDiag('m3u8.probe.spawn', { key, force });
+
+    void (async () => {
+      try {
+        const probe = await probeM3U8(url);
+        if (this.destroyed) return;
+        const policy = chooseHlsPolicy(probe);
+        setPolicyMem(url, { probe, policy, savedAt: Date.now() });
+        tsDiag('m3u8.probe.result', {
+          key, force, ok: probe.ok, reason: probe.reason,
+          manifestMs: probe.manifestMs, firstFragMs: probe.firstFragMs,
+          targetDuration: probe.targetDuration, segCount: probe.segCount,
+          segDurations: probe.segDurations.slice(0, 8),
+          isLive: probe.isLive, hasDiscontinuity: probe.hasDiscontinuity,
+          hasMap: probe.hasMap, hasByteRange: probe.hasByteRange,
+          fragHasMedia: probe.fragHasMedia, codecHint: probe.codecHint,
+          policy: policy.name,
+        });
+
+        // 如果当前 URL 已经变了，不处理
+        if (url !== this.currentUrl) return;
+
+        const prevName = this.currentPolicy?.name ?? 'none';
+        // 首次并行探测：仅当策略变化且当前还没成功起播（或强制重探测）才重启
+        const policyChanged = policy.name !== prevName;
+
+        if (!policyChanged) {
+          tsDiag('m3u8.policy.unchanged', { key, policy: policy.name });
+          return;
+        }
+
+        if (force) {
+          // 卡顿触发的强制探测：策略变了才重启；没变也没必要折腾
+          tsDiag('m3u8.reprobe.applied', { key, from: prevName, to: policy.name });
+          this.currentPolicy = policy;
+          this.cb.onModeDetected?.(this.currentMode, `hls:${policy.name}`);
+          this.pendingReprobeRestart = true;
+          // 只有在没有重试定时器时才立即重启，避免和 scheduleRetry 打架
+          if (this.retryTimer == null) {
+            this.restartCurrent();
+          }
+        } else {
+          // 首次并行探测：如果还没起播成功（fragLoadedCount === 0）才用新策略重启
+          // 若已经起播，说明默认/缓存策略可用，不动它，避免打断正在播的画面
+          if (this.fragLoadedCount === 0 && !this.hlsHasPlayedOnce) {
+            tsDiag('m3u8.policy.firstApply', { key, from: prevName, to: policy.name });
+            this.currentPolicy = policy;
+            this.cb.onModeDetected?.(this.currentMode, `hls:${policy.name}`);
+            this.restartCurrent();
+          } else {
+            tsDiag('m3u8.policy.deferred', { key, from: prevName, to: policy.name, fragLoadedCount: this.fragLoadedCount, playedOnce: this.hlsHasPlayedOnce });
+          }
+        }
+      } catch (e) {
+        tsDiag('m3u8.probe.throw', e);
+      } finally {
+        this.reprobeInFlight = false;
+      }
+    })();
+  }
+
+  private requestReprobe(reason: string): void {
+    if (this.destroyed || this.reprobeInFlight) return;
+    tsDiag('m3u8.reprobe.request', { reason, url: redactUrl(this.currentUrl) });
+    this.spawnProbe(this.currentUrl, true);
   }
 
   private safePlay() {
@@ -618,11 +739,7 @@ class LiveEngine {
     this.destroyHls();
     if (!Hls.isSupported()) { tsDiag('hls.unsupported'); this.playNative(sourceUrl); return; }
 
-    const policy = this.currentPolicy ?? chooseHlsPolicy({
-      ok: false, manifestMs: 0, firstFragMs: 0, targetDuration: 0, segDurations: [],
-      segCount: 0, isLive: true, hasDiscontinuity: false, hasMap: false, hasByteRange: false,
-      fragHasMedia: true, codecHint: '', reason: 'no policy',
-    });
+    const policy = this.currentPolicy ?? defaultPolicy();
 
     tsDiag('hls.create', {
       sourceUrl: redactUrl(sourceUrl),
@@ -729,6 +846,12 @@ class LiveEngine {
           reason: data?.reason,
           url: data?.url ? redactUrl(data.url) : undefined,
         });
+
+        // ★ 坏片达到阈值，触发再探测（忽略缓存），但仍让 hls.js 跳片
+        if (this.fragParsingErrors >= HLS_REPROBE_FRAG_ERR_TRIGGER && !this.reprobeInFlight) {
+          this.requestReprobe(`fragParsingError×${this.fragParsingErrors}`);
+        }
+
         const anchor = this.lastGoodFragAt || this.fragLoadingFirstAt || Date.now();
         const sinceLastGoodFrag = Date.now() - anchor;
         if (this.fragParsingErrors >= policy.fragParsingErrorLimit
@@ -821,6 +944,7 @@ class LiveEngine {
           });
           recordHlsFailure(this.currentUrl);
           this.cb.onVideoError('首片加载超时，尝试重连…');
+          this.requestReprobe('firstFragTimeout');
           this.scheduleRetry();
           firstFrameStartAt = Date.now();
           this.fragLoadingFirstAt = 0;
@@ -839,6 +963,7 @@ class LiveEngine {
           });
           recordHlsFailure(this.currentUrl);
           this.cb.onVideoError('该线路无响应，尝试重连…');
+          this.requestReprobe('noFragStart');
           this.scheduleRetry();
           firstFrameStartAt = Date.now();
           stuckNotified = false;
@@ -860,6 +985,7 @@ class LiveEngine {
         if (elapsed >= HLS_FIRST_FRAME_GRACE_SECONDS) {
           tsDiag('hls.watchdog.firstFrameTimeout', { elapsed: Math.round(elapsed), readyState: v.readyState, currentTime: +v.currentTime.toFixed(2), buffered: bufferSnapshot(v) });
           recordHlsFailure(this.currentUrl);
+          this.requestReprobe('firstFrameTimeout');
           this.scheduleRetry();
           firstFrameStartAt = Date.now();
           stuckNotified = false;
@@ -880,6 +1006,11 @@ class LiveEngine {
 
       if (Math.abs(v.currentTime - this.lastWatchdogTime) < 0.1) {
         this.stuckSeconds += 1;
+
+        // ★ 播放中持续卡顿触发再探测（不算 edge 等待）
+        if (!atEdge && this.stuckSeconds === HLS_REPROBE_STUCK_TRIGGER) {
+          this.requestReprobe(`stuck×${this.stuckSeconds}s`);
+        }
 
         if (atEdge) {
           edgeWaitSeconds += 1;
@@ -1165,10 +1296,12 @@ class LiveEngine {
     this.firstFragLoadedRecorded = false;
     this.fragParsingErrors = 0;
     this.lastGoodFragAt = 0;
+    this.hlsHasPlayedOnce = false;
+    this.pendingReprobeRestart = false;
 
     if (kind === 'hls') {
       this.destroyHls();
-      this.playHls(url);   // 复用 currentPolicy（同源策略一致）
+      this.playHls(url);
       return;
     }
 
@@ -1237,6 +1370,7 @@ class LiveEngine {
     this.firstFragLoadedRecorded = false;
     this.lastGoodFragAt = 0;
     this.currentPolicy = null;
+    this.pendingReprobeRestart = false;
     if (this.retryTimer != null) { window.clearTimeout(this.retryTimer); this.retryTimer = null; }
   }
 
@@ -1299,7 +1433,7 @@ function LiveVideoPlayer({
 }
 
 // ============================================================================
-// ===== LivePage 主体（与上一版一致，仅 UI 文案保留）=====
+// ===== LivePage 主体（与上一版一致）=====
 // ============================================================================
 
 export default function LivePage() {
