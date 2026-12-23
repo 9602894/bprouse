@@ -5,8 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useHoverDelay } from '../lib/useHoverDelay';
 import { usePlayerPanelPosition } from '../lib/usePlayerPanelPosition';
-import Hls from 'hls.js';
-import mpegts from 'mpegts.js';
+
 import { uiMem, setPlayTime } from '../lib/uiMemory';
 import { client } from '../api/client';
 import { cuesToSrt, parseSubtitleFile, shiftCues } from '../../engine/subtitle/parseSubtitle';
